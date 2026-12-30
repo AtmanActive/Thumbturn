@@ -1,0 +1,24 @@
+[Unit]
+Description=Private SSH agent for the Thumbturn gate (@KEY_USER@)
+After=network.target
+# Start limits are [Unit] options; systemd ignores them under [Service].
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@KEY_USER@
+Group=@KEY_USER@
+UMask=0077
+RuntimeDirectory=@KEY_USER@
+RuntimeDirectoryMode=0700
+# Audit log lines run as root ("+"); "-" means a missing logger never
+# blocks the unit.
+ExecStartPre=-+@SBIN@/thumbturn-log thumbturn-agent.service "starting"
+ExecStart=@SBIN@/thumbturn-agent-run
+ExecStopPost=-+@SBIN@/thumbturn-log --unit-result thumbturn-agent.service "stopped"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

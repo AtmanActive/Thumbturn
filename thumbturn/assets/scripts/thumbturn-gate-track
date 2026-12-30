@@ -1,0 +1,498 @@
+#!/usr/bin/python3 -I
+"""Thumbturn gate tracker: ties every signature the gate grants to the
+network connections that STOP will end.
+
+Per connection (thumbturn-gate.service runs socat as root, and socat execs
+this program on each accepted connection; stdin/stdout is the connection):
+    The peer's pid and uid come from the kernel (SO_PEERCRED). The program
+    then forks. The child drops to the key account and runs
+    thumbturn-gate-conn, the allow-list relay, which parses everything the
+    client sends. This root parent never reads from the client. Before the
+    relay passes a sign request to the agent, it asks the parent over a
+    private socket pair. The parent looks up the TCP connections held by
+    the client process and its descendants (the ssh that is logging in, or
+    the ProxyJump ssh it started) and appends them to the session records,
+    then answers yes. When it finds none (for example a program that only
+    relays the agent for another one), it answers no and the relay refuses
+    the signature. The record is on disk before the signature exists.
+
+thumbturn-gate-track sever    (thumbturn-disarm, as root, after the gate stopped)
+    Ends every process that still holds a recorded connection, of the uid
+    that made it: the ssh itself, or a background copy that inherited the
+    socket (a ControlPersist master, ssh -f). Ending the master ends every
+    session multiplexed over it. Writes what it ended to SEVERED_FILE for
+    the tamper report and clears the records.
+
+Logs to the audit log as thumbturn-gate-track. Never logs key material.
+"""
+
+import json
+import os
+import pwd
+import signal
+import socket
+import stat
+import struct
+import sys
+import time
+
+ENV_FILE = "/etc/thumbturn.env"
+DEFAULT_LOG_FILE = "/var/log/thumbturn.log"
+DEFAULT_RUN = "/run/thumbturn"
+COMPONENT = "thumbturn-gate-track"
+PROC = "/proc"
+CMDLINE_MAX = 300
+SESSIONS_NAME = "gate-sessions"
+SEVERED_NAME = "severed.json"
+TERM_GRACE = 3.0  # seconds between SIGTERM and SIGKILL
+TCP_LISTEN = "0A"
+
+
+def read_env(path=ENV_FILE):
+    import shlex
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                key, sep, raw = line.strip().partition("=")
+                if sep and key.isidentifier():
+                    try:
+                        parts = shlex.split(raw)
+                    except ValueError:
+                        continue
+                    values[key] = parts[0] if parts else ""
+    except OSError:
+        pass
+    return values
+
+
+def clean(text):
+    return "".join(ch if ch.isprintable() else " " for ch in str(text)).strip()
+
+
+def audit(env, message):
+    path = env.get("LOG_FILE") or DEFAULT_LOG_FILE
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"{stamp}: [{COMPONENT}] {clean(message)}\n"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        os.write(fd, line.encode("utf-8", errors="replace"))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+# --------------------------------------------------------------------------
+# /proc helpers (proc root is a parameter so the tests can fake it)
+# --------------------------------------------------------------------------
+
+def _read(path, limit=65536):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(limit)
+    except OSError:
+        return None
+
+
+def pids(proc=PROC):
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return []
+    return [int(n) for n in names if n.isdigit()]
+
+
+def proc_stat(pid, proc=PROC):
+    """(ppid, starttime) from /proc/<pid>/stat, or None."""
+    raw = _read(f"{proc}/{pid}/stat")
+    if not raw:
+        return None
+    # "pid (comm) state ppid ... starttime(22nd field) ..."; comm may hold ")".
+    fields = raw[raw.rfind(b")") + 2:].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def proc_uid(pid, proc=PROC):
+    raw = _read(f"{proc}/{pid}/status")
+    if not raw:
+        return None
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            if len(parts) > 1 and parts[1].isdigit():
+                return int(parts[1])
+    return None
+
+
+def describe(pid, proc=PROC):
+    raw = _read(f"{proc}/{pid}/cmdline", 4096)
+    if not raw:
+        return "?"
+    cmd = clean(raw.rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace"))
+    return cmd[:CMDLINE_MAX] + ("…" if len(cmd) > CMDLINE_MAX else "")
+
+
+def descendants(root, proc=PROC):
+    children = {}
+    for pid in pids(proc):
+        info = proc_stat(pid, proc)
+        if info:
+            children.setdefault(info[0], []).append(pid)
+    found, queue = [], [root]
+    seen = {root}
+    while queue:
+        for child in children.get(queue.pop(), []):
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+                queue.append(child)
+    return found
+
+
+def socket_inodes(pid, proc=PROC):
+    inodes = set()
+    base = f"{proc}/{pid}/fd"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return inodes
+    for name in names:
+        try:
+            target = os.readlink(f"{base}/{name}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            try:
+                inodes.add(int(target[8:-1]))
+            except ValueError:
+                pass
+    return inodes
+
+
+def tcp_inodes(pid, proc=PROC):
+    """Inodes of the TCP sockets (any state but LISTEN) in the network
+    namespace of <pid>."""
+    inodes = set()
+    for name in ("tcp", "tcp6"):
+        raw = _read(f"{proc}/{pid}/net/{name}", 8 * 1024 * 1024)
+        if not raw:
+            continue
+        for line in raw.decode("ascii", "replace").splitlines()[1:]:
+            cols = line.split()
+            if len(cols) < 10 or cols[3] == TCP_LISTEN:
+                continue
+            try:
+                inode = int(cols[9])
+            except ValueError:
+                continue
+            if inode:
+                inodes.add(inode)
+    return inodes
+
+
+def snapshot(pid, proc=PROC):
+    """TCP socket inodes held by <pid> and its descendants."""
+    tcp = tcp_inodes(pid, proc)
+    if not tcp:
+        return set()
+    held = set()
+    for member in [pid, *descendants(pid, proc)]:
+        held |= socket_inodes(member, proc) & tcp
+    return held
+
+
+# --------------------------------------------------------------------------
+# Records
+# --------------------------------------------------------------------------
+
+def run_dir(env):
+    return env.get("THUMBTURN_RUN") or DEFAULT_RUN
+
+
+def safe_run_dir(env):
+    """The runtime directory, created if missing; None unless it is a real
+    directory owned by root that no one else can write to."""
+    path = run_dir(env)
+    try:
+        os.makedirs(path, mode=0o755, exist_ok=True)
+        info = os.lstat(path)
+    except OSError:
+        return None
+    # Root's own directory in production. (Run as another user, by the
+    # tests, that user's own directory.)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+            or info.st_mode & 0o022):
+        return None
+    return path
+
+
+def append_record(env, entry):
+    base = safe_run_dir(env)
+    if base is None:
+        return False
+    try:
+        fd = os.open(f"{base}/{SESSIONS_NAME}",
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return False
+    try:
+        os.write(fd, (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def load_records(path):
+    entries = []
+    raw = _read(path, 16 * 1024 * 1024)
+    if not raw:
+        return entries
+    for line in raw.decode("utf-8", "replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and isinstance(entry.get("uid"), int)
+                and isinstance(entry.get("inodes"), list)):
+            entry["inodes"] = [i for i in entry["inodes"] if isinstance(i, int)]
+            entries.append(entry)
+    return entries
+
+
+# --------------------------------------------------------------------------
+# Per-connection tracking
+# --------------------------------------------------------------------------
+
+def peer_credentials(sock):
+    pid, uid, _gid = struct.unpack(
+        "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    return pid, uid
+
+
+def decide(env, conn_id, pid, uid, start, proc=PROC, record=append_record):
+    """Answer one sign request: True when the client's connections are on
+    record (now), False to withhold the signature."""
+    info = proc_stat(pid, proc)
+    if info is None or info[1] != start:
+        audit(env, f"connection {conn_id}: client pid {pid} is gone; signature withheld")
+        return False
+    inodes = snapshot(pid, proc)
+    cmd = describe(pid, proc)
+    if not inodes:
+        audit(env, f"connection {conn_id}: no network connection found for pid {pid} "
+                   f"(uid {uid}): {cmd}; signature withheld, as STOP could not end its session")
+        return False
+    entry = {"time": int(time.time()), "conn": conn_id, "pid": pid, "start": start,
+             "uid": uid, "inodes": sorted(inodes), "cmd": cmd}
+    if not record(env, entry):
+        audit(env, f"connection {conn_id}: cannot write the session record; signature withheld")
+        return False
+    return True
+
+
+def serve(env):
+    client = socket.socket(fileno=os.dup(0))
+    try:
+        pid, uid = peer_credentials(client)
+    except OSError:
+        pid, uid = 0, -1
+    info = proc_stat(pid) if pid > 0 else None
+    start = info[1] if info else None
+    try:
+        key = pwd.getpwnam(env.get("KEY_USER", ""))
+    except KeyError:
+        audit(env, "error: KEY_USER is not an account; gate connection dropped")
+        return 1
+    sbin = env.get("SBIN") or "/usr/local/sbin"
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    child = os.fork()
+    if child == 0:
+        try:
+            ours.close()
+            client.close()
+            os.set_inheritable(theirs.fileno(), True)
+            if os.geteuid() == 0:
+                os.setgroups([])
+                os.setgid(key.pw_gid)
+                os.setuid(key.pw_uid)
+            child_env = {"PATH": "/usr/bin:/bin", "HOME": key.pw_dir, "LANG": "C.UTF-8",
+                         "THUMBTURN_TRACK_FD": str(theirs.fileno())}
+            os.execve(f"{sbin}/thumbturn-gate-conn", [f"{sbin}/thumbturn-gate-conn"], child_env)
+        finally:
+            os._exit(127)
+
+    # Parent: keep no handle on the client connection.
+    theirs.close()
+    client.close()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 0)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+
+    tracked = 0
+    while True:
+        try:
+            request = ours.recv(1)
+        except OSError:
+            break
+        if request != b"S":
+            break  # EOF or a protocol error: stop answering (the relay refuses)
+        ok = pid > 0 and start is not None and decide(env, child, pid, uid, start)
+        if ok:
+            tracked += 1
+        try:
+            ours.sendall(b"Y" if ok else b"N")
+        except OSError:
+            break
+    _, status = os.waitpid(child, 0)
+    if tracked:
+        audit(env, f"connection {child}: recorded the network connections of pid {pid} "
+                   f"(uid {uid}) for {tracked} signature(s); STOP will end them")
+    return os.waitstatus_to_exitcode(status)
+
+
+# --------------------------------------------------------------------------
+# Severing (at disarm)
+# --------------------------------------------------------------------------
+
+def find_holders(entries, proc=PROC, skip=()):
+    """{pid: (uid, cmd, entry)} for every process that holds a recorded
+    socket and runs as the uid that made the recorded connection."""
+    wanted = {}
+    for entry in entries:
+        for inode in entry["inodes"]:
+            wanted.setdefault((entry["uid"], inode), entry)
+    uids = {uid for uid, _ in wanted}
+    holders = {}
+    for pid in pids(proc):
+        if pid == 1 or pid in skip:
+            continue
+        uid = proc_uid(pid, proc)
+        if uid not in uids:
+            continue
+        for inode in socket_inodes(pid, proc):
+            entry = wanted.get((uid, inode))
+            if entry is not None:
+                holders[pid] = (uid, describe(pid, proc), entry)
+                break
+    return holders
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie has let go of its sockets already.
+    raw = _read(f"{PROC}/{pid}/stat")
+    if raw:
+        rest = raw[raw.rfind(b")") + 2:].split()
+        if rest and rest[0] == b"Z":
+            return False
+    return True
+
+
+def end_processes(holders, kill=os.kill, alive=_alive, grace=TERM_GRACE, sleep=time.sleep):
+    """SIGTERM, then SIGKILL after `grace` seconds. Returns {pid: how}."""
+    how = {}
+    for pid in holders:
+        try:
+            kill(pid, signal.SIGTERM)
+            how[pid] = "SIGTERM"
+        except ProcessLookupError:
+            how[pid] = "gone"
+        except OSError as exc:
+            how[pid] = f"error: {exc.strerror or exc}"
+    deadline = time.monotonic() + grace
+    pending = [pid for pid, h in how.items() if h == "SIGTERM"]
+    while pending and time.monotonic() < deadline:
+        sleep(0.1)
+        pending = [pid for pid in pending if alive(pid)]
+    for pid in pending:
+        try:
+            kill(pid, signal.SIGKILL)
+            how[pid] = "SIGKILL"
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            how[pid] = f"error: {exc.strerror or exc}"
+    return how
+
+
+def write_severed(env, items):
+    base = safe_run_dir(env)
+    if base is None:
+        return
+    path = f"{base}/{SEVERED_NAME}"
+    tmp = f"{path}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"time": int(time.time()), "severed": items}, fh)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def sever(env, proc=PROC, kill=os.kill):
+    base = safe_run_dir(env)
+    if base is None:
+        print(f"cannot use {run_dir(env)}; nothing severed")
+        audit(env, f"error: {run_dir(env)} is not a root-only directory; nothing severed")
+        return 1
+    path = f"{base}/{SESSIONS_NAME}"
+    entries = load_records(path)
+    holders = find_holders(entries, proc, skip={os.getpid(), os.getppid()}) if entries else {}
+    how = end_processes(holders, kill=kill) if holders else {}
+    items = []
+    for pid, (uid, cmd, entry) in sorted(holders.items()):
+        items.append({"pid": pid, "uid": uid, "cmd": cmd, "how": how.get(pid, "?"),
+                      "opened_by": entry.get("cmd", "?")})
+        audit(env, f"severed a through-gate connection: pid {pid} (uid {uid}, "
+                   f"{how.get(pid, '?')}): {cmd}")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        audit(env, f"warning: cannot clear {path}: {exc}")
+    write_severed(env, items)
+    if items:
+        print(f"severed {len(items)} through-gate connection(s)")
+        audit(env, f"severed {len(items)} process(es) holding through-gate connections")
+    else:
+        print("no through-gate connection was still open")
+        audit(env, f"no through-gate connection was still open ({len(entries)} recorded)")
+    return 0
+
+
+def main(argv):
+    env = read_env()
+    if len(argv) > 1:
+        if argv[1] == "sever":
+            if os.geteuid() != 0:
+                print("thumbturn-gate-track sever must run as root", file=sys.stderr)
+                return 1
+            return sever(env)
+        print("usage: thumbturn-gate-track [sever]", file=sys.stderr)
+        return 2
+    return serve(env)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

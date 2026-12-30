@@ -1,0 +1,17 @@
+[Unit]
+Description=Thumbturn audit log entries from @DESKTOP_USER@
+
+[Socket]
+# The desktop user may read the audit log but not write to it. Their
+# entries (the app, the terminals it opens) come here instead, and
+# thumbturn-log@.service writes them, as root, under their own names only.
+# systemd creates /run/thumbturn (root, 0755) for the socket at boot.
+ListenStream=/run/thumbturn/log.sock
+Accept=yes
+SocketUser=@DESKTOP_USER@
+SocketGroup=root
+SocketMode=0600
+MaxConnections=32
+
+[Install]
+WantedBy=sockets.target

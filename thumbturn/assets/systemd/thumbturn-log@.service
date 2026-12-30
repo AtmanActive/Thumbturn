@@ -1,0 +1,21 @@
+[Unit]
+Description=Thumbturn audit log entry from @DESKTOP_USER@
+
+[Service]
+# One instance per connection to thumbturn-log.socket, with the connection
+# on stdin. It checks who connected (SO_PEERCRED) and what they may log.
+ExecStart=@SBIN@/thumbturn-logd
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+# "-": a missing log file must not stop the unit (logd then drops the entry).
+ReadWritePaths=-@LOG_FILE@
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

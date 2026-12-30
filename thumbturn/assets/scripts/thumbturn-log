@@ -1,0 +1,37 @@
+#!/bin/bash
+# Thumbturn audit log writer, shared by the helper scripts and the systemd
+# units:
+#
+#     thumbturn-log [--unit-result] COMPONENT MESSAGE...
+#
+# Appends one line "YYYY-MM-DD HH:MM:SS: [COMPONENT] MESSAGE" to LOG_FILE
+# from /etc/thumbturn.env (default /var/log/thumbturn.log). With
+# --unit-result (for ExecStopPost=), systemd's SERVICE_RESULT, EXIT_CODE
+# and EXIT_STATUS are appended to the message.
+#
+# Never fails: logging must not break the action being logged.
+unit_result=0
+if [[ "${1:-}" == "--unit-result" ]]; then
+    unit_result=1
+    shift
+fi
+component="${1:-thumbturn}"
+shift || true
+message="$*"
+if (( unit_result )); then
+    message+=" (result: ${SERVICE_RESULT:-unknown}, exit: ${EXIT_CODE:-unknown}"
+    message+="${EXIT_STATUS:+ ${EXIT_STATUS}})"
+fi
+# One entry per line, whatever the message contains.
+message="${message//$'\r'/ }"
+message="${message//$'\n'/ | }"
+
+LOG_FILE=""
+# shellcheck disable=SC1091
+source /etc/thumbturn.env 2>/dev/null || true
+LOG_FILE="${LOG_FILE:-/var/log/thumbturn.log}"
+
+# 2>/dev/null first, so a failed redirection is silent too.
+printf '%s: [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$component" "$message" \
+    2>/dev/null >> "$LOG_FILE" || true
+exit 0

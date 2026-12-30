@@ -1,0 +1,32 @@
+[Unit]
+Description=On/off gate in front of the @KEY_USER@ SSH agent
+After=thumbturn-agent.service
+Requires=thumbturn-agent.service
+
+[Service]
+Type=simple
+# socat runs as root so that thumbturn-gate-track can see which network
+# connections a client holds; nothing that parses client data runs as root.
+UMask=0077
+# Each connection: socat forks and execs thumbturn-gate-track on the
+# accepted socket (nofork = the program gets the connection itself, so it
+# can read the peer's credentials). The tracker drops to @KEY_USER@ and runs
+# thumbturn-gate-conn, which relays allowed requests to
+# /run/@KEY_USER@/agent.sock and logs who connected and what passed. Before
+# a signature, the tracker records the client's TCP connections so that
+# thumbturn-disarm can end them.
+ExecStart=@SOCAT@ UNIX-LISTEN:/run/@KEY_USER@/gate.sock,fork,unlink-early,umask=0077 EXEC:@SBIN@/thumbturn-gate-track,nofork
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ExecStartPost=+@SBIN@/thumbturn-grant-socket
+# Audit log lines run as root ("+"); "-" means a missing logger never
+# blocks the unit.
+ExecStartPre=-+@SBIN@/thumbturn-log thumbturn-gate.service "starting (gate opening)"
+ExecStopPost=-+@SBIN@/thumbturn-log --unit-result thumbturn-gate.service "stopped (gate closed)"
+Restart=on-failure
+RestartSec=1
+# socat exits 143 (128+SIGTERM) on a normal stop; that is success, not a failure.
+SuccessExitStatus=143
+
+# No install section on purpose: the gate is never enabled at boot.

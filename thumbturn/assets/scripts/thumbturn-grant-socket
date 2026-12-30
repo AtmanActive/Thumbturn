@@ -1,0 +1,20 @@
+#!/bin/bash
+# Thumbturn grant-socket. Runs as root via the "+" prefix in the gate
+# unit, on every gate start, including a Restart=. socat itself stays
+# KEY_USER, which is what the agent peer check requires. socat's user=
+# option would chown the socket, and KEY_USER is not allowed to chown a
+# file to someone else.
+set -euo pipefail
+source /etc/thumbturn.env
+# Audit log: every step goes to LOG_FILE through thumbturn-log.
+audit() { "${SBIN}/thumbturn-log" thumbturn-grant-socket "$@" 2>/dev/null || true; }
+audit "started (by $GATE_UNIT)"
+trap 'audit "exited (status $?)"' EXIT
+for ((i = 0; i < 50; i++)); do
+    [[ -S "$GATE_SOCK" ]] && break
+    sleep 0.1
+done
+[[ -S "$GATE_SOCK" ]] || { printf 'gate socket did not appear\n' >&2; audit "error: gate socket $GATE_SOCK did not appear"; exit 1; }
+# rw on this socket only. The real agent socket has no such ACL.
+"$SETFACL" -m "u:${DESKTOP_USER}:rw" "$GATE_SOCK"
+audit "granted ${DESKTOP_USER} rw on $GATE_SOCK"

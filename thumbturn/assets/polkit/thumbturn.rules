@@ -1,0 +1,8 @@
+// Managed by Thumbturn. Restrict both gate actions to the desktop user.
+polkit.addRule(function(action, subject) {
+    if (action.id == "thumbturn.gate.arm" || action.id == "thumbturn.gate.disarm") {
+        if (subject.user != "@DESKTOP_USER@") {
+            return polkit.Result.NO;
+        }
+    }
+});

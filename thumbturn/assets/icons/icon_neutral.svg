@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img">
+    <title>Thumbturn</title>
+    <circle cx="16" cy="16" r="14" fill="#3daee9"/>
+    <circle cx="16" cy="16" r="11.25" fill="#1b89c4"/>
+    <circle cx="16" cy="16" r="9.75" fill="#3daee9"/>
+    <g transform="rotate(-16 16 16)">
+        <rect x="13.1" y="5.5" width="5.8" height="21" rx="2.9" fill="#f3e2ad"/>
+        <rect x="14.55" y="7.2" width="1.45" height="15.2" rx="0.7" fill="#fff" opacity="0.55"/>
+    </g>
+</svg>

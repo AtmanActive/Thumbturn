@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>Thumbturn</vendor>
+  <vendor_url>https://github.com/AtmanActive/Thumbturn</vendor_url>
+  <!-- Arming asks for the desktop user's own password (auth_self), mirroring
+       the sudo semantics of the reference installer: the AI runs as this same
+       user, and on stock Debian root is locked, so auth_admin would make the
+       gate impossible to arm. Disarming stays password-less (fail-closed).
+       Both actions are restricted to the desktop user by thumbturn.rules. -->
+  <action id="thumbturn.gate.arm">
+    <description>Arm the Thumbturn SSH gate</description>
+    <message>Authentication is required to arm the Thumbturn SSH gate</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/sbin/thumbturn-arm</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+  <action id="thumbturn.gate.disarm">
+    <description>Disarm the Thumbturn SSH gate</description>
+    <message>Disarm the Thumbturn SSH gate</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/sbin/thumbturn-disarm</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

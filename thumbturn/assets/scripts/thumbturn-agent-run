@@ -1,0 +1,42 @@
+#!/bin/bash
+# Thumbturn agent runner.
+# Loaded key material lives in this process, not in a file the desktop
+# user can open. There is no agent operation that returns the private key.
+set -euo pipefail
+source /etc/thumbturn.env
+umask 077
+# Audit log: every step goes to LOG_FILE through thumbturn-log.
+audit() { "${SBIN}/thumbturn-log" thumbturn-agent-run "$@" 2>/dev/null || true; }
+audit "started (uid $EUID)"
+trap 'audit "exited (status $?)"' EXIT
+
+[[ -d "$RUN_DIR" ]] || { printf 'runtime directory %s is missing\n' "$RUN_DIR" >&2; audit "error: runtime directory $RUN_DIR is missing"; exit 1; }
+
+"$SSH_AGENT" -D -a "$AGENT_SOCK" &
+pid=$!
+audit "started ssh-agent (pid $pid) on $AGENT_SOCK"
+cleanup() {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    audit "stopped ssh-agent (pid $pid)"
+}
+trap 'audit "received stop signal"; cleanup; exit 0' TERM INT
+
+for ((i = 0; i < 50; i++)); do
+    [[ -S "$AGENT_SOCK" ]] && break
+    kill -0 "$pid" 2>/dev/null || { audit "error: ssh-agent exited before creating its socket"; wait "$pid" || true; exit 1; }
+    sleep 0.1
+done
+[[ -S "$AGENT_SOCK" ]] || { audit "error: ssh-agent socket did not appear"; cleanup; exit 1; }
+
+# SSH_AUTH_SOCK must be this socket. An inherited socket would make
+# ssh-add load the key into some other agent.
+# timeout: a passphrase prompt would otherwise hang the boot service.
+# The key is created with an empty passphrase on purpose.
+if ! timeout 15 env SSH_AUTH_SOCK="$AGENT_SOCK" "$SSH_ADD" "$PRIV_KEY"; then
+    audit "error: could not load $PRIV_KEY into the agent"
+    cleanup
+    exit 1
+fi
+audit "loaded $PRIV_KEY into the agent; serving"
+wait "$pid"

@@ -1,0 +1,71 @@
+#!/bin/bash
+# Thumbturn arm. Authorisation comes from polkit, not from this script.
+# The directory ACL is the real switch: execute only, no write, so the
+# desktop user cannot replace gate.sock with a socket of their own.
+# The timer is what makes a forgotten click expire. Boot does not arm.
+set -euo pipefail
+source /etc/thumbturn.env
+# Audit log: every step goes to LOG_FILE through thumbturn-log.
+audit() { "${SBIN}/thumbturn-log" thumbturn-arm "$@" 2>/dev/null || true; }
+caller="uid ${PKEXEC_UID:-$EUID}${PKEXEC_UID:+ via pkexec}"
+audit "started (args: ${*:-none}; by $caller)"
+trap 'audit "exited (status $?)"' EXIT
+fail() { printf '%s\n' "$1" >&2; audit "error: $1"; exit 1; }
+
+# Thumbturn's runtime directory is root's: no one else can create the lock
+# file (or anything else) there first. (/run/lock is world-writable.)
+THUMBTURN_RUN="${THUMBTURN_RUN:-/run/thumbturn}"
+mkdir -p -m 0755 "$THUMBTURN_RUN"
+exec 9>"$LOCK_FILE"
+flock 9
+
+minutes="${1:-$DEFAULT_ARM_MINUTES}"
+# The rest of the arguments: the enabled remotes, as USER@HOST:PORT, whose
+# authorized_keys the tamper check compares when the gate closes.
+targets=("${@:2}")
+
+if [[ "$minutes" != "permanent" ]]; then
+    [[ "$minutes" =~ ^[0-9]+$ ]] || fail 'minutes must be a number or "permanent"'
+    [[ "$minutes" -ge 1 && "$minutes" -le "$MAX_ARM_MINUTES" ]] \
+        || fail "minutes must be 1..$MAX_ARM_MINUTES"
+fi
+
+systemctl is-active --quiet "$AGENT_UNIT" || fail "$AGENT_UNIT is not running"
+[[ -d "$RUN_DIR" && -S "$AGENT_SOCK" ]] || fail 'agent socket missing'
+
+# Search permission on the directory, nothing else. No write, so the
+# socket cannot be unlinked and replaced by the desktop user.
+"$SETFACL" -m "u:${DESKTOP_USER}:x" "$RUN_DIR"
+audit "granted ${DESKTOP_USER} search (x) on $RUN_DIR"
+
+systemctl stop "${TIMER_UNIT}.timer" 2>/dev/null || true
+systemctl reset-failed "${TIMER_UNIT}.service" "${TIMER_UNIT}.timer" 2>/dev/null || true
+audit "cleared any previous disarm timer ${TIMER_UNIT}"
+if systemctl is-active --quiet "$GATE_UNIT"; then
+    # Already open (a new deadline): the window and its baseline stay.
+    audit "gate already open; keeping the tamper baseline taken when it opened"
+else
+    # Read every remote's authorized_keys before anyone can use the key.
+    # A remote that cannot be read is reported, and does not stop the arm.
+    "${SBIN}/thumbturn-tamper-check" baseline "${targets[@]}" \
+        || audit "warning: thumbturn-tamper-check baseline failed (status $?)"
+fi
+systemctl restart "$GATE_UNIT"
+audit "restarted $GATE_UNIT (gate open)"
+
+if [[ "$minutes" == "permanent" ]]; then
+    # Permanent mode: no timer. A reboot still disarms (the gate is never
+    # enabled at boot).
+    printf 'armed permanently\n'
+    audit "armed permanently (no timer)"
+else
+    # A new arm replaces the previous deadline rather than stacking timers.
+    systemd-run \
+        --unit="$TIMER_UNIT" \
+        --description="Disarm ${KEY_USER} SSH gate" \
+        --collect \
+        --on-active="${minutes}min" \
+        "${SBIN}/thumbturn-disarm"
+    printf 'armed for %s minutes\n' "$minutes"
+    audit "armed for $minutes minutes; timer ${TIMER_UNIT} will run thumbturn-disarm"
+fi

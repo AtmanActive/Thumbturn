@@ -1,0 +1,406 @@
+#!/usr/bin/python3 -I
+"""Thumbturn gate connection logger.
+
+thumbturn-gate-track runs this once per connection to the gate socket, as
+KEY_USER, with the accepted connection on stdin/stdout. It connects
+to the real agent socket and relays agent-protocol messages, but only the
+requests on the allow-list below (list keys, sign, two extensions) reach
+the agent; any other request is answered here with SSH_AGENT_FAILURE, as
+the agent itself answers a request it does not support. It writes to the
+audit log (LOG_FILE in /etc/thumbturn.env):
+
+    connection <id> opened:  who connected (SO_PEERCRED pid/uid, the
+                             process command line and its parent)
+    connection <id> refused: a request that is not allowed, by type (the
+                             first few per connection)
+    connection <id> closed:  duration, and which requests, refusals and
+                             replies passed
+
+A sign request reaches the agent only after thumbturn-gate-track (the
+root parent, asked over THUMBTURN_TRACK_FD) has recorded the client's
+network connections, so that STOP can end them. When it cannot, the
+signature is refused like a request off the allow-list.
+
+Only message types (and an extension's name) are logged, never payloads or
+key material. A message is held in memory only until it is passed on; a
+refused request's payload is skipped, not stored. A malformed or oversized
+message ends the connection. Logging failures are ignored.
+"""
+
+import collections
+import os
+import shlex
+import signal
+import socket
+import struct
+import sys
+import time
+
+ENV_FILE = "/etc/thumbturn.env"
+DEFAULT_LOG_FILE = "/var/log/thumbturn.log"
+COMPONENT = "thumbturn-gate"
+CMDLINE_MAX = 300
+
+# draft-ietf-sshm-ssh-agent message numbers.
+REQUESTS = {
+    1: "list keys (v1)", 3: "challenge (v1)", 7: "add key (v1)",
+    8: "remove key (v1)", 9: "remove all keys (v1)", 24: "add key (v1, constrained)",
+    11: "list keys", 13: "sign", 17: "add key",
+    18: "remove key", 19: "remove all keys", 20: "add smartcard key",
+    21: "remove smartcard key", 22: "lock agent", 23: "unlock agent",
+    25: "add key (constrained)", 26: "add smartcard key (constrained)",
+    27: "extension",
+}
+REPLIES = {
+    5: "failure", 6: "success", 12: "key list", 14: "signature",
+    28: "extension failure",
+}
+
+# What an AI agent's ssh needs from the agent: list the keys, sign with
+# one, and the two extensions OpenSSH clients use (session-bind ties a
+# signature to the host being logged in to; query lists extensions).
+# Adding, removing, locking and smartcard requests never reach the agent.
+EXTENSION = 27
+SIGN = 13
+ALLOWED = {11, SIGN}
+ALLOWED_EXTENSIONS = {"session-bind@openssh.com", "query"}
+FAILURE = struct.pack(">IB", 1, 5)  # SSH_AGENT_FAILURE
+REQUEST_MAX = 256 * 1024  # OpenSSH's own limit for one agent message
+REPLY_MAX = 1024 * 1024
+REFUSALS_LOGGED = 5  # per connection; the rest are counted in "closed"
+
+
+def read_env(path=ENV_FILE):
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                key, sep, raw = line.strip().partition("=")
+                if sep and key.isidentifier():
+                    try:
+                        parts = shlex.split(raw)
+                    except ValueError:
+                        continue
+                    values[key] = parts[0] if parts else ""
+    except OSError:
+        pass
+    return values
+
+
+def clean(text):
+    """One printable line: control characters become spaces."""
+    return "".join(ch if ch.isprintable() else " " for ch in text).strip()
+
+
+class AuditLog:
+    def __init__(self, path, conn_id):
+        self.path = path
+        self.prefix = f"connection {conn_id}"
+
+    def write(self, message):
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{stamp}: [{COMPONENT}] {self.prefix} {clean(message)}\n"
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        except OSError:
+            return
+        try:
+            os.write(fd, line.encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def _read_proc(pid, name):
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as fh:
+            return fh.read(4096)
+    except OSError:
+        return None
+
+
+def describe_peer(sock):
+    """'pid 123 uid 1000 (alice): ssh host; parent: bash (pid 99)'."""
+    try:
+        pid, uid, _gid = struct.unpack(
+            "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    except OSError:
+        return "unknown peer"
+    try:
+        import pwd
+        user = pwd.getpwuid(uid).pw_name
+    except (KeyError, ImportError):
+        user = "?"
+    text = f"pid {pid} uid {uid} ({user})"
+    raw = _read_proc(pid, "cmdline")
+    if raw:
+        cmd = raw.rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace")
+        cmd = clean(cmd)
+        if len(cmd) > CMDLINE_MAX:
+            cmd = cmd[:CMDLINE_MAX] + "…"
+        text += f": {cmd}"
+    stat = _read_proc(pid, "stat")
+    if stat:
+        # "pid (comm) state ppid ..."; comm may contain spaces and ")".
+        fields = stat[stat.rfind(b")") + 2:].split()
+        if len(fields) >= 2 and fields[1].isdigit():
+            ppid = int(fields[1])
+            comm = _read_proc(ppid, "comm")
+            name = clean(comm.decode("utf-8", "replace")) if comm else "?"
+            text += f"; parent: {name} (pid {ppid})"
+    return text
+
+
+class Tally:
+    """Counts of message names, for the "closed" log entry."""
+
+    def __init__(self):
+        self.counts = {}
+
+    def add(self, name):
+        self.counts[name] = self.counts.get(name, 0) + 1
+
+    def summary(self, incomplete=False):
+        parts = [f"{name} ×{n}" for name, n in self.counts.items()] or ["none"]
+        if incomplete:
+            parts.append("(stream not fully parsed)")
+        return ", ".join(parts)
+
+
+class MessageReader:
+    """Splits one direction of the stream into agent-protocol messages
+    (uint32 length, byte type, payload).
+
+    keep(mtype) says whether a message's bytes are needed; when it is
+    false the payload is skipped by count and never stored. A length of
+    zero or over `limit` marks the stream broken."""
+
+    def __init__(self, limit, keep=lambda mtype: True):
+        self.limit = limit
+        self.keep = keep
+        self.header = b""
+        self.mtype = None
+        self.body = None
+        self.remaining = 0
+        self.broken = False
+
+    def feed(self, data):
+        """Returns the messages completed by `data`, as (type, frame) pairs;
+        frame is the whole message, or None when it was skipped."""
+        done = []
+        view = memoryview(data)
+        while view and not self.broken:
+            if self.mtype is None:
+                need = 5 - len(self.header)
+                self.header += bytes(view[:need])
+                view = view[need:]
+                if len(self.header) < 5:
+                    break
+                length, mtype = struct.unpack(">IB", self.header)
+                if length < 1 or length > self.limit:
+                    self.broken = True
+                    break
+                self.mtype = mtype
+                self.remaining = length - 1
+                self.body = bytearray(self.header) if self.keep(mtype) else None
+                self.header = b""
+            step = min(self.remaining, len(view))
+            if self.body is not None:
+                self.body += view[:step]
+            view = view[step:]
+            self.remaining -= step
+            if not self.remaining:
+                frame = bytes(self.body) if self.body is not None else None
+                done.append((self.mtype, frame))
+                self.mtype, self.body = None, None
+        return done
+
+    @property
+    def incomplete(self):
+        return self.broken or bool(self.header) or self.mtype is not None
+
+
+def extension_name(frame):
+    """The name an SSH_AGENTC_EXTENSION request asks for, or None."""
+    if len(frame) < 9:
+        return None
+    (size,) = struct.unpack(">I", frame[5:9])
+    if size > len(frame) - 9:
+        return None
+    return frame[9:9 + size].decode("utf-8", "replace")
+
+
+def refusal(mtype, frame):
+    """None when the request may go to the agent, else what to log."""
+    if mtype in ALLOWED:
+        return None
+    name = REQUESTS.get(mtype, f"type {mtype}")
+    if mtype == EXTENSION:
+        ext = extension_name(frame) if frame else None
+        if ext in ALLOWED_EXTENSIONS:
+            return None
+        ext = clean(ext)[:80] if ext is not None else "(malformed)"
+        return f"{name} {ext}"
+    return name
+
+
+UNTRACKED = "sign (no network connection the gate could end at STOP)"
+
+
+class Tracker:
+    """Asks thumbturn-gate-track (the root parent) to record the client's
+    network connections before a signature is made. Without it (no
+    THUMBTURN_TRACK_FD), every signature is refused: fail closed."""
+
+    def __init__(self, fd=None):
+        self.sock = None
+        if fd is not None:
+            try:
+                self.sock = socket.socket(fileno=fd)
+            except OSError:
+                self.sock = None
+
+    def allow_sign(self):
+        if self.sock is None:
+            return False
+        try:
+            self.sock.sendall(b"S")
+            return self.sock.recv(1) == b"Y"
+        except OSError:
+            return False
+
+    @classmethod
+    def from_env(cls):
+        raw = os.environ.get("THUMBTURN_TRACK_FD", "")
+        return cls(int(raw)) if raw.isdigit() else cls()
+
+
+class Relay:
+    """Passes allowed requests to the agent and the agent's replies back;
+    answers every other request itself with SSH_AGENT_FAILURE.
+
+    The agent answers requests in order, so a refusal is held until the
+    replies to the requests before it have been passed on."""
+
+    def __init__(self, client, agent, log, tracker=None):
+        self.client = client
+        self.agent = agent
+        self.log = log
+        self.tracker = tracker if tracker is not None else Tracker()
+        self.up = MessageReader(REQUEST_MAX, keep=lambda t: t in ALLOWED or t == EXTENSION)
+        self.down = MessageReader(REPLY_MAX)
+        self.requests = Tally()
+        self.refused = Tally()
+        self.replies = Tally()
+        self.queue = collections.deque()  # "agent" or "refused", in request order
+
+    def _flush_refusals(self):
+        while self.queue and self.queue[0] == "refused":
+            self.queue.popleft()
+            self.client.sendall(FAILURE)
+
+    def from_client(self, data):
+        for mtype, frame in self.up.feed(data):
+            self.requests.add(REQUESTS.get(mtype, f"type {mtype}"))
+            why = refusal(mtype, frame)
+            reason = "not on the gate's allow-list"
+            if why is None and mtype == SIGN and not self.tracker.allow_sign():
+                why, reason = UNTRACKED, "the session could not be tracked"
+            if why is None:
+                self.queue.append("agent")
+                self.agent.sendall(frame)
+            else:
+                self.refused.add(why)
+                total = sum(self.refused.counts.values())
+                if total <= REFUSALS_LOGGED:
+                    note = "; further refusals are only counted" if total == REFUSALS_LOGGED else ""
+                    self.log.write(f"refused: {why} ({reason}){note}")
+                self.queue.append("refused")
+                self._flush_refusals()
+        return "" if not self.up.broken else "malformed or oversized request"
+
+    def from_agent(self, data):
+        for mtype, frame in self.down.feed(data):
+            self.replies.add(REPLIES.get(mtype, f"type {mtype}"))
+            if self.queue and self.queue[0] == "agent":
+                self.queue.popleft()
+            self.client.sendall(frame)
+            self._flush_refusals()
+        return "" if not self.down.broken else "malformed or oversized agent reply"
+
+    def run(self):
+        """Relay until both directions are closed; returns a problem or ""."""
+        import select
+
+        peers = {self.client: self.agent, self.agent: self.client}
+        handlers = {self.client: self.from_client, self.agent: self.from_agent}
+        readable = [self.client, self.agent]
+        while readable:
+            ready, _, _ = select.select(readable, [], [])
+            for src in ready:
+                try:
+                    data = src.recv(65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    readable.remove(src)
+                    try:
+                        peers[src].shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    problem = handlers[src](data)
+                except OSError:
+                    return "peer went away"
+                if problem:
+                    return problem
+        return ""
+
+    def summary(self):
+        return (f"requests: {self.requests.summary(self.up.incomplete)}; "
+                f"refused: {self.refused.summary()}; "
+                f"replies: {self.replies.summary(self.down.incomplete)}")
+
+
+def main():
+    env = read_env()
+    log = AuditLog(env.get("LOG_FILE") or DEFAULT_LOG_FILE, os.getpid())
+    agent_path = env.get("AGENT_SOCK", "")
+    started = time.monotonic()
+    relay = None
+
+    def closed(how):
+        counts = relay.summary() if relay else "requests: none"
+        log.write(f"closed ({how}) after {time.monotonic() - started:.1f} s; {counts}")
+
+    def on_term(signum, _frame):
+        closed(f"cut: {signal.Signals(signum).name}, gate stopping")
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+
+    try:
+        client = socket.socket(fileno=os.dup(0))
+    except OSError as exc:
+        log.write(f"error: stdin is not the gate connection: {exc}")
+        return 1
+    log.write(f"opened: {describe_peer(client)}")
+
+    agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        agent.connect(agent_path)
+    except OSError as exc:
+        log.write(f"error: cannot reach the agent at {agent_path or '(AGENT_SOCK unset)'}: {exc}")
+        closed("agent unreachable")
+        return 1
+    relay = Relay(client, agent, log, Tracker.from_env())
+    problem = relay.run()
+    closed(problem or "normally")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

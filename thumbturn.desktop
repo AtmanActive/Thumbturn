@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Thumbturn
+GenericName=SSH Gate
+Comment=On-demand SSH access for AI agents: open the gate, then close it when done
+Exec=thumbturn
+Icon=thumbturn
+Terminal=false
+Categories=Utility;Network;Security;
+Keywords=ssh;gate;agent;security;
+StartupWMClass=thumbturn
+StartupNotify=true

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thumbturn"
+dynamic = ["version"]
+description = "On-demand SSH gate for AI agents: password-less access that opens only while you allow it"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Thumbturn contributors" }]
+keywords = ["ssh", "gate", "agents", "security", "ssh-agent"]
+classifiers = [
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "PySide6>=6.5",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+thumbturn = "thumbturn.app:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "thumbturn.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["thumbturn*"]
+
+[tool.setuptools.package-data]
+thumbturn = [
+    "qml/*.qml",
+    "assets/scripts/*",
+    "assets/systemd/*",
+    "assets/polkit/*",
+    "assets/icons/*",
+    "assets/icons/koboyo/*",
+    "assets/sfx/*",
+]

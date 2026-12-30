@@ -1,0 +1,49 @@
+#!/bin/bash
+# Thumbturn disarm. Fail-closed and idempotent: stopping a stopped gate
+# is success. The transient timer calls this as root, so polkit allows
+# it without authentication. Turning the switch off must never require
+# a password.
+set -euo pipefail
+source /etc/thumbturn.env
+# Audit log: every step goes to LOG_FILE through thumbturn-log.
+audit() { "${SBIN}/thumbturn-log" thumbturn-disarm "$@" 2>/dev/null || true; }
+caller="uid ${PKEXEC_UID:-$EUID}${PKEXEC_UID:+ via pkexec}"
+# The transient disarm timer runs this as root, without pkexec.
+[[ -z "${PKEXEC_UID:-}" && -n "${INVOCATION_ID:-}" ]] && caller="systemd (timer ${TIMER_UNIT} expired)"
+audit "started (by $caller)"
+trap 'audit "exited (status $?)"' EXIT
+
+# Thumbturn's runtime directory is root's: no one else can create the lock
+# file (or anything else) there first. (/run/lock is world-writable.)
+THUMBTURN_RUN="${THUMBTURN_RUN:-/run/thumbturn}"
+mkdir -p -m 0755 "$THUMBTURN_RUN"
+exec 9>"$LOCK_FILE"
+flock 9
+
+systemctl stop "$GATE_UNIT" 2>/dev/null || true
+audit "stopped $GATE_UNIT"
+rm -f "$GATE_SOCK"
+audit "removed $GATE_SOCK (if it existed)"
+if [[ -d "$RUN_DIR" ]]; then
+    "$SETFACL" -b "$RUN_DIR" 2>/dev/null || true
+    chmod 700 "$RUN_DIR"
+    chown "${KEY_USER}:${KEY_USER}" "$RUN_DIR"
+    audit "reset $RUN_DIR to 0700 ${KEY_USER}:${KEY_USER}, no ACL"
+fi
+# Stop the timer only. Stopping TIMER_UNIT.service from inside the
+# transient service that is running this script would kill us mid-way.
+systemctl stop "${TIMER_UNIT}.timer" 2>/dev/null || true
+systemctl reset-failed "${TIMER_UNIT}.timer" 2>/dev/null || true
+audit "stopped disarm timer ${TIMER_UNIT} (if any)"
+printf 'disarmed\n'
+audit "disarmed"
+
+# The gate is closed. Now end what it let through: every ssh process (and
+# background copy) holding a network connection that was given a
+# signature while the gate was open.
+"${SBIN}/thumbturn-gate-track" sever \
+    || audit "warning: thumbturn-gate-track sever failed (status $?)"
+# Then, with nothing of the open window left running, check that no one
+# added a key to a remote's authorized_keys meanwhile.
+"${SBIN}/thumbturn-tamper-check" verify \
+    || audit "warning: thumbturn-tamper-check verify failed (status $?)"

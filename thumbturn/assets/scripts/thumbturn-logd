@@ -1,0 +1,158 @@
+#!/usr/bin/python3 -I
+"""Thumbturn log service: writes the desktop user's audit entries.
+
+The desktop user can read the audit log but not write to it, so that
+nothing running as them (an AI agent included) can add lines that look
+like they came from the gate, the helper scripts or the key account.
+Instead the desktop app (and the terminals it opens) send their entries to
+thumbturn-log.socket, and systemd runs this program, as root, once per
+connection with the connection on stdin.
+
+Each line the client sends is "component<TAB>message". The peer's uid comes
+from the kernel (SO_PEERCRED); only the desktop user is served, and only
+under the component names the desktop app uses. The time stamp is this
+program's, not the client's. A message becomes one printable line of at
+most MESSAGE_MAX characters. Everything else is refused, and the refusal
+is logged as thumbturn-logd.
+"""
+
+import os
+import pwd
+import shlex
+import socket
+import struct
+import sys
+import time
+
+ENV_FILE = "/etc/thumbturn.env"
+DEFAULT_LOG_FILE = "/var/log/thumbturn.log"
+COMPONENT = "thumbturn-logd"
+# The components the desktop user's programs log as (see README, Audit log).
+DESKTOP_COMPONENTS = frozenset({
+    "thumbturn-app",
+    "thumbturn-key-send",
+    "thumbturn-key-check",
+    "thumbturn-key-remove",
+    "thumbturn-ssh-test",
+})
+MESSAGE_MAX = 2000
+READ_MAX = 64 * 1024  # per connection
+READ_TIMEOUT = 5.0
+REFUSALS_LOGGED = 3
+
+
+def read_env(path=ENV_FILE):
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                key, sep, raw = line.strip().partition("=")
+                if sep and key.isidentifier():
+                    try:
+                        parts = shlex.split(raw)
+                    except ValueError:
+                        continue
+                    values[key] = parts[0] if parts else ""
+    except OSError:
+        pass
+    return values
+
+
+def clean(text):
+    return "".join(ch if ch.isprintable() else " " for ch in str(text)).strip()
+
+
+def format_line(component, message, when=None):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when))
+    text = clean(message)
+    if len(text) > MESSAGE_MAX:
+        text = text[:MESSAGE_MAX] + "…"
+    return f"{stamp}: [{component}] {text}\n"
+
+
+def entries(data, peer_uid, desktop_uid):
+    """(lines to write, refusals) for what one connection sent."""
+    lines, refusals = [], []
+    if peer_uid != desktop_uid:
+        return lines, [f"refused a connection from uid {peer_uid} (only the desktop user may log here)"]
+    text = data.decode("utf-8", errors="replace")
+    for raw in text.split("\n"):
+        if not raw.strip():
+            continue
+        component, sep, message = raw.partition("\t")
+        component = component.strip()
+        if not sep or component not in DESKTOP_COMPONENTS:
+            # Name the refused component only by its safe characters, so a
+            # refusal can never read like another component's entry.
+            shown = "".join(ch for ch in component if ch.isascii() and (ch.isalnum() or ch in "-_"))
+            refusals.append(f"refused an entry from uid {peer_uid} as "
+                            f"{shown[:40] or '(no component)'!r}: "
+                            "not a component the desktop user may log as")
+            continue
+        lines.append(format_line(component, message))
+    return lines, refusals
+
+
+def append(path, lines):
+    if not lines:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        os.write(fd, "".join(lines).encode("utf-8", errors="replace"))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def read_all(sock):
+    sock.settimeout(READ_TIMEOUT)
+    chunks, size = [], 0
+    while size < READ_MAX:
+        try:
+            chunk = sock.recv(min(65536, READ_MAX - size))
+        except (OSError, socket.timeout):
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    data = b"".join(chunks)
+    # Only whole lines count; a cut-off last line is dropped.
+    if size >= READ_MAX and b"\n" in data:
+        data = data[:data.rindex(b"\n") + 1]
+    return data
+
+
+def main():
+    env = read_env()
+    log_file = env.get("LOG_FILE") or DEFAULT_LOG_FILE
+    try:
+        desktop_uid = pwd.getpwnam(env.get("DESKTOP_USER", "")).pw_uid
+    except KeyError:
+        desktop_uid = None
+    try:
+        sock = socket.socket(fileno=os.dup(0))
+        pid, uid, _gid = struct.unpack(
+            "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    except OSError:
+        return 1
+    if desktop_uid is None:
+        append(log_file, [format_line(COMPONENT, "error: DESKTOP_USER is not an account; "
+                                                 "entry dropped")])
+        return 1
+    data = read_all(sock) if uid == desktop_uid else b""
+    lines, refusals = entries(data, uid, desktop_uid)
+    notes = [format_line(COMPONENT, f"{r} (pid {pid})") for r in refusals[:REFUSALS_LOGGED]]
+    if len(refusals) > REFUSALS_LOGGED:
+        notes.append(format_line(COMPONENT, f"{len(refusals) - REFUSALS_LOGGED} more refusal(s) "
+                                            f"from pid {pid} not logged"))
+    append(log_file, lines + notes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
