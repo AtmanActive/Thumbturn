@@ -36,7 +36,33 @@ jobs:
     outputs:
       version: ${{ steps.read.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      # Not actions/checkout: this repository uses SHA-256 object IDs and
+      # checkout always creates a SHA-1 repository, so its fetch fails
+      # ("couldn't find remote ref <64 hex digits>"). The commit's source
+      # tarball from the API needs no git at all.
+      - name: Fetch the source of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$1" -o "$RUNNER_TEMP/src.tar.gz"
+          }
+          if ! get "$GITHUB_SHA"; then
+            echo "tarball by commit ID failed; trying $GITHUB_REF_NAME"
+            get "$GITHUB_REF_NAME"
+            # Its top folder is <owner>-<repo>-<short commit ID>: it must be this commit.
+            top="$(tar -tzf "$RUNNER_TEMP/src.tar.gz" | head -n 1)"
+            short="${top%/}"; short="${short##*-}"
+            case "$GITHUB_SHA" in
+              "$short"*) ;;
+              *) echo "::error::$GITHUB_REF_NAME has moved on from $GITHUB_SHA (got $short); run the workflow again"; exit 1 ;;
+            esac
+          fi
+          tar -xzf "$RUNNER_TEMP/src.tar.gz" --strip-components=1
+          rm -f "$RUNNER_TEMP/src.tar.gz"
+          test -f thumbturn/__init__.py
+
       - id: read
         env:
           DEB_REVISION: ${{ inputs.deb_revision }}
@@ -70,7 +96,34 @@ jobs:
       ARCH: ${{ matrix.arch }}
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v5
+      # Not actions/checkout: this repository uses SHA-256 object IDs and
+      # checkout always creates a SHA-1 repository, so its fetch fails
+      # ("couldn't find remote ref <64 hex digits>"). The commit's source
+      # tarball from the API needs no git at all.
+      - name: Fetch the source of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates
+          get() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$1" -o "$RUNNER_TEMP/src.tar.gz"
+          }
+          if ! get "$GITHUB_SHA"; then
+            echo "tarball by commit ID failed; trying $GITHUB_REF_NAME"
+            get "$GITHUB_REF_NAME"
+            # Its top folder is <owner>-<repo>-<short commit ID>: it must be this commit.
+            top="$(tar -tzf "$RUNNER_TEMP/src.tar.gz" | head -n 1)"
+            short="${top%/}"; short="${short##*-}"
+            case "$GITHUB_SHA" in
+              "$short"*) ;;
+              *) echo "::error::$GITHUB_REF_NAME has moved on from $GITHUB_SHA (got $short); run the workflow again"; exit 1 ;;
+            esac
+          fi
+          tar -xzf "$RUNNER_TEMP/src.tar.gz" --strip-components=1
+          rm -f "$RUNNER_TEMP/src.tar.gz"
+          test -f thumbturn/__init__.py
 
       - name: Build the package
         env:
@@ -136,8 +189,36 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      # gh finds the repository from this, as there is no git checkout here.
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v5
+      # Not actions/checkout: this repository uses SHA-256 object IDs and
+      # checkout always creates a SHA-1 repository, so its fetch fails
+      # ("couldn't find remote ref <64 hex digits>"). The commit's source
+      # tarball from the API needs no git at all.
+      - name: Fetch the source of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$1" -o "$RUNNER_TEMP/src.tar.gz"
+          }
+          if ! get "$GITHUB_SHA"; then
+            echo "tarball by commit ID failed; trying $GITHUB_REF_NAME"
+            get "$GITHUB_REF_NAME"
+            # Its top folder is <owner>-<repo>-<short commit ID>: it must be this commit.
+            top="$(tar -tzf "$RUNNER_TEMP/src.tar.gz" | head -n 1)"
+            short="${top%/}"; short="${short##*-}"
+            case "$GITHUB_SHA" in
+              "$short"*) ;;
+              *) echo "::error::$GITHUB_REF_NAME has moved on from $GITHUB_SHA (got $short); run the workflow again"; exit 1 ;;
+            esac
+          fi
+          tar -xzf "$RUNNER_TEMP/src.tar.gz" --strip-components=1
+          rm -f "$RUNNER_TEMP/src.tar.gz"
+          test -f thumbturn/__init__.py
 
       - uses: actions/download-artifact@v5
         with:
