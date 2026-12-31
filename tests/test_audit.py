@@ -52,7 +52,11 @@ class AppWriterTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = Path(self.tmp.name) / "thumbturn.log"
         self.env = Path(self.tmp.name) / "thumbturn.env"
-        self.env.write_text(f"KEY_USER=ssh-for-ai\nLOG_FILE='{self.log}'\n", encoding="utf-8")
+        # LOG_SOCK points into the temp dir too: without it audit.log falls
+        # back to the real /run/thumbturn/log.sock and, on a machine where
+        # Thumbturn is installed, writes into the real audit log.
+        self.env.write_text(f"KEY_USER=ssh-for-ai\nLOG_FILE='{self.log}'\n"
+                            f"LOG_SOCK={Path(self.tmp.name) / 'absent.sock'}\n", encoding="utf-8")
         self.addCleanup(audit.enable, False)
 
     def tearDown(self):
@@ -680,7 +684,9 @@ class TerminalWrapperTest(unittest.TestCase):
     def test_wrap_skips_missing_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "absent.log"
-            command = backend.wrap_with_audit("true", "c", "x", str(log))
+            # An absent socket too, never the real /run/thumbturn/log.sock.
+            command = backend.wrap_with_audit("true", "c", "x", str(log),
+                                              str(Path(tmp) / "absent.sock"))
             proc = subprocess.run(["bash", "-c", command])
             self.assertEqual(proc.returncode, 0)
             self.assertFalse(log.exists())

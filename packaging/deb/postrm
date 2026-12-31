@@ -1,0 +1,36 @@
+#!/bin/sh
+# Thumbturn postrm: remove what postinst's bootstrap.sh installed (the
+# privileged helper and its polkit action). What the Setup tab installed
+# (the key account and its key, gate services, helper scripts, the env file
+# and the audit log) is kept: deleting the key account deletes the private
+# key, which only you can decide. uninstall.sh removes all of it, asking
+# first; it is on the release page and in the source repository.
+set -e
+
+case "$1" in
+    remove|purge)
+        rm -f /usr/local/sbin/thumbturn-admin \
+              /usr/share/polkit-1/actions/thumbturn-admin.policy
+        rm -rf /usr/local/lib/thumbturn
+        # The gate's own policy is installed by bootstrap.sh and again by
+        # Setup's "helper scripts" step, which also writes /etc/thumbturn.env.
+        # Without that file, Setup never ran: the policy is ours alone.
+        if [ ! -e /etc/thumbturn.env ]; then
+            rm -f /usr/share/polkit-1/actions/thumbturn.policy
+        fi
+        if [ "$1" = remove ] && [ -e /etc/thumbturn.env ]; then
+            echo "Thumbturn: the system setup made from the Setup tab was kept (key account,"
+            echo "           gate services, scripts in /usr/local/sbin, /etc/thumbturn.env, audit log)."
+            echo "           To remove it, run uninstall.sh as your desktop user:"
+            echo "           https://github.com/AtmanActive/Thumbturn/blob/main/uninstall.sh"
+        fi
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

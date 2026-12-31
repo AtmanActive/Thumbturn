@@ -82,6 +82,7 @@ echo "installed ${LIB}/admin.py and ${LIB}/assets/"
 audit "installed ${LIB}/admin.py and ${LIB}/assets/ from ${SRC} (root:root, 0755/0644)"
 
 # 2. Wrapper: fixed path, root-owned, what polkit authorizes -----------------
+install -d -o root -g root -m 0755 "$SBIN"   # base-files makes it; be sure
 cat > "${WRAPPER}" <<'EOF'
 #!/bin/sh
 exec /usr/bin/python3 /usr/local/lib/thumbturn/admin.py "$@"

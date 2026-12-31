@@ -25,8 +25,12 @@ def _install_desktop_integration() -> None:
     Copies the main icon (thumbturn.svg) into ~/.local/share/icons/hicolor and writes
     ~/.local/share/applications/thumbturn.desktop with StartupWMClass=thumbturn
     (matching QGuiApplication's desktopFileName). Never raises; the app must
-    start even if this fails.
+    start even if this fails. Skipped when the Debian package's system-wide
+    entry and icon are installed: a per-user copy would shadow them and stay
+    in the menu after the package is removed.
     """
+    if paths.SYSTEM_DESKTOP_ENTRY.is_file():
+        return
     try:
         home = Path.home()
         icon_dir = home / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"

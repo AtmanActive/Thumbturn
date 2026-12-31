@@ -87,7 +87,23 @@ ON state can be timer-based as well, so it automatically closes the gate after N
 A two-minute tour, looping: Setup from all-red to all-green, the Remotes list, opening the gate, a password-less login through it, the tray menu, and what happens at STOP when an agent has planted a key and left a connection open. The same tour as a video: [thumbturn-demo.avi](gfx/demo/thumbturn-demo.avi); single screenshots are in [gfx/demo/](gfx/demo/).
 
 
-## Bootstrap (required once)
+
+## Install from a release (.deb)
+Each [release](https://github.com/AtmanActive/Thumbturn/releases) has Debian packages for `amd64` and `arm64`.
+
+```bash
+sudo apt install ./thumbturn_1.0.0-1_amd64.deb
+```
+
+apt installs what Thumbturn needs (PySide6 and its QML modules, `pkexec`, `socat`, `acl`, `openssh-client`). The package puts the app in `/usr/share/thumbturn`, adds `thumbturn` to `/usr/bin` and a menu entry, and its install script runs the bundled `bootstrap.sh`, so you can skip the next section and go straight to the Setup tab.
+
+`sudo apt remove thumbturn` closes the gate if it is open and removes what the package and its bootstrap installed. What you made from the Setup tab stays (the key account and its key, the gate services and scripts, the audit log): run [`uninstall.sh`](#uninstall) first if you want that gone too. It is also attached to each release.
+
+
+## Install from source (by cloning this repository or downloading the ZIP)
+<details>
+
+### Bootstrap (required once)
 The privileged Setup buttons do **not** run arbitrary code as root and do **not** ask for the root password (which is locked on stock Debian anyway). Instead, a one-time bootstrap script installs a root-owned helper and two [polkit](https://github.com/polkit-org/polkit/) actions, so polkit can authorize the actions for **you** (`auth_self`).
 
 From the repository root:
@@ -109,7 +125,7 @@ It then asks polkit to reload (`systemctl try-restart polkit`, non-fatal if unav
 
 Why the bootstrap exists at all: pkexec matches actions by the executed binary's path. The app's privileged helper is `/usr/local/sbin/thumbturn-admin` precisely so polkit can authorize it with one narrow action (`thumbturn.admin`, `auth_self` — your own password). The alternative — pointing pkexec straight at `/usr/bin/python3 …/admin.py` — cannot be authorized this way, because the matching rule would then apply to every pkexec'd Python program on your system. And with no matching action at all, polkit falls back to its built-in default (`auth_admin`), which on stock Debian 13 prompts for the **root** password, which is locked by default, so every Setup button would fail no matter what you typed.
 
-## Alternative: prepare the system without the bootstrap
+### Alternative: prepare the system without the bootstrap
 
 If you would rather not install any root-owned helper at all, you can prepare the machine yourself with one command:
 
@@ -130,7 +146,7 @@ Differences from the bootstrap route, so you know what you are opting out of:
 - Nothing else is different: same files installed, same units, same key pair. The Uninstall section below applies unchanged.
 - You still need `sudo` for this script (of course), and you still must have [PySide6](https://pypi.org/project/PySide6/) and `pkexec` available to run the app.
 
-## Run
+### Run
 Requires Debian 13 (or similar), Python 3.11+, PySide6, and `pkexec`. On Debian/Ubuntu install it with `apt install pkexec` (it is its own package and is not installed by default); on Fedora/Arch/openSUSE pkexec ships inside the `polkit` package. One-time preparation before the first run (choose one): `sudo ./bootstrap.sh` (recommended — enables the GUI's Setup buttons with your own password) or `sudo ./install_requirements_as_sudo_instead_of_bootstrap.sh` (prepares everything without the helper; see the section above).
 
 From a checkout of this repository:
@@ -166,6 +182,10 @@ Run the tests with:
 ```sh
 python3 -m unittest discover
 ```
+
+</details>
+
+
 
 ## Audit log
 Everything Thumbturn does is appended to one audit log, `/var/log/thumbturn.log` by default on Debian 13 (the path is `LOG_FILE` in `/etc/thumbturn.env`). Each line reads:
@@ -304,7 +324,11 @@ It asks for your sudo password for the system parts. `sudo ./uninstall.sh` also 
 
 It is safe to run again; parts that are already gone are skipped. It leaves the packages Setup installed (`socat`, `acl` and the like), which other software may use.
 
-Finally, you can remove the repository checkout. The `pkexec` package itself can stay; polkit is used by the system.
+Finally, you can remove the repository checkout (or, if you installed the package, `sudo apt remove thumbturn`). The `pkexec` package itself can stay; polkit is used by the system.
+
+## Other platforms
+If you would like to adjust Thumbturn to make it work on more platforms and environments, your pull requests are always welcome.
+
 
 ## License
 Developed by AtmanActive 2026.

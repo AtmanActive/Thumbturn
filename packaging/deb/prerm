@@ -1,0 +1,19 @@
+#!/bin/sh
+# Thumbturn prerm: when the package is removed (not upgraded), close the SSH
+# gate first, so password-less access does not stay open without the app
+# that shows it. Closing never needs a password and is always safe.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -x /usr/local/sbin/thumbturn-disarm ] && command -v systemctl >/dev/null 2>&1 \
+                && systemctl is-active --quiet thumbturn-gate.service 2>/dev/null; then
+            echo "Thumbturn: closing the SSH gate before removal."
+            /usr/local/sbin/thumbturn-disarm || echo "Thumbturn: could not close the gate; run: sudo /usr/local/sbin/thumbturn-disarm" >&2
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+esac
+
+exit 0

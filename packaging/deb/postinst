@@ -1,0 +1,35 @@
+#!/bin/sh
+# Thumbturn postinst: install the root-owned privileged helper and the polkit
+# actions (/usr/local/sbin/thumbturn-admin, /usr/local/lib/thumbturn,
+# thumbturn{,-admin}.policy) by running the bundled bootstrap.sh, exactly as
+# "sudo ./bootstrap.sh" does for a source checkout. Re-run on every upgrade,
+# so the helper always matches the installed app.
+set -e
+
+case "$1" in
+    configure)
+        upgrading=""
+        [ -n "$2" ] && upgrading=yes
+        if ! out="$(/usr/share/thumbturn/bootstrap.sh 2>&1)"; then
+            printf '%s\n' "$out" >&2
+            echo "thumbturn: installing the privileged helper failed (output above)." >&2
+            exit 1
+        fi
+        echo "Thumbturn: privileged helper and polkit actions installed."
+        if [ -n "$upgrading" ] && [ -e /etc/thumbturn.env ]; then
+            echo "Thumbturn: upgraded from $2. Open the app's Setup tab: steps whose files"
+            echo "           changed in this version show red; click them to update."
+        else
+            echo "Thumbturn: start it from the application menu or run: thumbturn"
+            echo "           The Setup tab walks you through the rest (it asks for your own password)."
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

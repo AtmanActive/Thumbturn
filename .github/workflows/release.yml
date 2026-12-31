@@ -1,0 +1,198 @@
+# Build the Thumbturn Debian packages and put them in a draft release.
+#
+# Started by hand only: Actions tab -> "Release (draft)" -> Run workflow.
+# For each architecture it builds the .deb in a Debian 13 container, installs
+# it with apt (which proves its dependencies resolve there), runs the unit
+# tests and the app's start-up smoke test, removes it again, and keeps the
+# .deb. Then it creates (or refreshes) the draft release v<version>, where
+# <version> is __version__ in thumbturn/__init__.py. Nothing is published:
+# you review the draft on GitHub and publish it yourself.
+
+name: Release (draft)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run the unit tests on each architecture before releasing
+        type: boolean
+        default: true
+      deb_revision:
+        description: Debian revision; the package version is <app version>-<revision>
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Read the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: read
+        env:
+          DEB_REVISION: ${{ inputs.deb_revision }}
+        run: |
+          version="$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' thumbturn/__init__.py)"
+          if ! [[ "$version" =~ ^[0-9][0-9A-Za-z.+~]*$ ]]; then
+            echo "::error file=thumbturn/__init__.py::could not read a valid __version__ (got '$version')"
+            exit 1
+          fi
+          if ! [[ "$DEB_REVISION" =~ ^[0-9A-Za-z.+~]+$ ]]; then
+            echo "::error::deb_revision '$DEB_REVISION' is not a valid Debian revision"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Thumbturn $version (package $version-$DEB_REVISION)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build .deb (${{ matrix.arch }})
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie
+    env:
+      ARCH: ${{ matrix.arch }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the package
+        env:
+          DEB_REVISION: ${{ inputs.deb_revision }}
+          # Optional repository variable, "Name <email>"; the build script
+          # has a default.
+          DEB_MAINTAINER: ${{ vars.DEB_MAINTAINER }}
+        run: |
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          bash packaging/deb/build-deb.sh "$ARCH" dist
+
+      - name: Install it (apt resolves the dependencies on this architecture)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./dist/thumbturn_*_"$ARCH".deb
+          # What postinst (bootstrap.sh) must have put in place:
+          test -x /usr/local/sbin/thumbturn-admin
+          test -f /usr/local/lib/thumbturn/admin.py
+          test -f /usr/share/polkit-1/actions/thumbturn-admin.policy
+          test -f /usr/share/polkit-1/actions/thumbturn.policy
+          useradd --create-home tester
+
+      - name: Unit tests (as an unprivileged user, against this checkout)
+        if: inputs.run_tests
+        run: |
+          cp -a . /home/tester/src
+          chown -R tester: /home/tester/src
+          cd /home/tester/src
+          runuser -u tester -- env HOME=/home/tester QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+            python3 -m unittest discover -s tests
+
+      - name: Smoke test (the installed app starts and loads all of its QML)
+        run: |
+          cd /home/tester
+          runuser -u tester -- env HOME=/home/tester QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+            timeout 120 thumbturn --smoke-test 2>&1 | tee smoke.log
+          grep -q "Thumbturn smoke test: started OK" smoke.log
+
+      - name: Remove it (postrm takes back what postinst installed)
+        run: |
+          apt-get remove -y thumbturn
+          test ! -e /usr/local/sbin/thumbturn-admin
+          test ! -e /usr/local/lib/thumbturn
+          test ! -e /usr/share/polkit-1/actions/thumbturn-admin.policy
+          test ! -e /usr/share/polkit-1/actions/thumbturn.policy
+          apt-get purge -y thumbturn
+
+      - name: Lintian report (informational)
+        continue-on-error: true
+        run: |
+          apt-get install -y --no-install-recommends lintian
+          lintian --info --no-tag-display-limit dist/*.deb || true
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: deb-*
+          path: dist
+          merge-multiple: true
+
+      - name: Collect the release files
+        run: |
+          cp uninstall.sh dist/uninstall.sh
+          cd dist
+          sha256sum -- *.deb uninstall.sh > SHA256SUMS
+          ls -l
+          {
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or refresh the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DEB_REVISION: ${{ inputs.deb_revision }}
+        run: |
+          tag="v$VERSION"
+          pkg="$VERSION-$DEB_REVISION"
+          cat > notes.md <<EOF
+          ## Thumbturn Install (Debian 13, KDE Plasma, possibly works on other linux desktops as well)
+
+          Download the package for your machine (\`dpkg --print-architecture\` tells you which one you need), then:
+
+          \`\`\`bash
+          sudo apt install ./thumbturn_${pkg}_amd64.deb   # or _arm64.deb
+          \`\`\`
+
+          apt pulls in PySide6, polkit, socat and the rest. The package also installs the privileged helper and polkit actions (what \`bootstrap.sh\` would run from a source checkout), so start **Thumbturn** from the menu and follow the Setup screen.
+
+          To remove everything Setup created (key account, gate services, scripts, audit log), run \`uninstall.sh\` from this release as your desktop user, then \`sudo apt remove thumbturn\`.
+
+          Checksums: \`SHA256SUMS\`.
+          EOF
+
+          state="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$state" = "false" ]; then
+            echo "::error::release $tag is already published. Raise __version__ in thumbturn/__init__.py, or use a new deb_revision and publish by hand."
+            exit 1
+          elif [ "$state" = "true" ]; then
+            echo "Refreshing the existing draft $tag"
+            gh release edit "$tag" --draft --target "$GITHUB_SHA" --title "Thumbturn $VERSION" --notes-file notes.md
+            gh release upload "$tag" dist/* --clobber
+          else
+            echo "Creating the draft $tag"
+            gh release create "$tag" dist/* --draft --target "$GITHUB_SHA" \
+              --title "Thumbturn $VERSION" --notes-file notes.md --generate-notes
+          fi
+          url="$(gh release view "$tag" --json url --jq .url)"
+          echo "Draft release: $url" >> "$GITHUB_STEP_SUMMARY"

@@ -51,3 +51,41 @@ class AutostartTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DesktopIntegrationTest(unittest.TestCase):
+    """The per-user menu entry and icon the app writes at startup."""
+
+    def setUp(self):
+        from thumbturn import app, paths
+
+        self.app, self.paths = app, paths
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        for patcher in (
+            mock.patch.object(Path, "home", return_value=self.home),
+            # Never the real audit log, never the real desktop databases.
+            mock.patch.object(app.audit, "log", return_value=False),
+            mock.patch.object(app.subprocess, "run"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.entry = self.home / ".local/share/applications/thumbturn.desktop"
+        self.icon = self.home / ".local/share/icons/hicolor/scalable/apps/thumbturn.svg"
+
+    def test_writes_entry_and_icon_without_the_package(self):
+        absent = Path(self.tmp.name) / "no-system-entry.desktop"
+        with mock.patch.object(self.paths, "SYSTEM_DESKTOP_ENTRY", absent):
+            self.app._install_desktop_integration()
+        self.assertTrue(self.entry.is_file())
+        self.assertTrue(self.icon.is_file())
+
+    def test_skipped_when_the_package_entry_exists(self):
+        system_entry = Path(self.tmp.name) / "thumbturn.desktop"
+        system_entry.write_text("[Desktop Entry]\n", encoding="utf-8")
+        with mock.patch.object(self.paths, "SYSTEM_DESKTOP_ENTRY", system_entry):
+            self.app._install_desktop_integration()
+        self.assertFalse(self.entry.exists())
+        self.assertFalse(self.icon.exists())

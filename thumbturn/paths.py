@@ -61,6 +61,11 @@ SOUND_GATE_OFF = SFX_DIR / "gate_off.wav"
 ICON_KEY_LINK = ILLUSTRATIONS_DIR / "solid-universal-link.svg"
 
 APP_NAME = "Thumbturn"
+# Menu entry installed by the Debian package. When present, the app does
+# not write its own per-user copy (which would outlive the package).
+SYSTEM_DESKTOP_ENTRY = Path(
+    os.environ.get("THUMBTURN_SYSTEM_DESKTOP_ENTRY", "/usr/share/applications/thumbturn.desktop")
+)
 CONFIG_FILE_NAME = "thumbturn.config.json"
 
 # Installed (root-owned) locations. These mirror what admin.py installs.
