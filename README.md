@@ -92,7 +92,7 @@ A two-minute tour, looping: Setup from all-red to all-green, the Remotes list, o
 Each [release](https://github.com/AtmanActive/Thumbturn/releases) has Debian packages for `amd64` and `arm64`.
 
 ```bash
-sudo apt install ./thumbturn_1.0.0-1_amd64.deb
+sudo apt install ./thumbturn_<version>-1_amd64.deb   # the file you downloaded
 ```
 
 apt installs what Thumbturn needs (PySide6 and its QML modules, `pkexec`, `socat`, `acl`, `openssh-client`). The package puts the app in `/usr/share/thumbturn`, adds `thumbturn` to `/usr/bin` and a menu entry, and its install script runs the bundled `bootstrap.sh`, so you can skip the next section and go straight to the Setup tab.

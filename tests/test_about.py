@@ -10,8 +10,10 @@ from thumbturn import backend, paths
 
 class VersionTest(unittest.TestCase):
     def test_version_is_defined_once(self):
-        self.assertEqual(thumbturn.__version__, "1.0.0")
-        self.assertRegex(thumbturn.__version__, r"^\d+\.\d+\.\d+$")
+        # Whatever the version is (it changes with each release), it is
+        # MAJOR.MINOR.PATCH and lives only in thumbturn/__init__.py.
+        version = thumbturn.__version__
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
         with open(paths.REPO_ROOT / "pyproject.toml", "rb") as fh:
             project = tomllib.load(fh)
         self.assertNotIn("version", project["project"])  # no second copy
@@ -21,7 +23,7 @@ class VersionTest(unittest.TestCase):
         # Nothing else in the package hard-codes a version string.
         for path in paths.PACKAGE_DIR.rglob("*"):
             if path.suffix in (".py", ".qml") and path.name != "__init__.py":
-                self.assertIsNone(re.search(r"\b1\.0\.0\b", path.read_text()), path)
+                self.assertIsNone(re.search(rf"\b{re.escape(version)}\b", path.read_text()), path)
 
     def test_backend_exposes_it(self):
         self.assertEqual(backend.Backend._get_app_version(None), thumbturn.__version__)
