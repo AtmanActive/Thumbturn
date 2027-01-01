@@ -546,7 +546,6 @@ Item {
                                 ToolTip.visible: hovered
                                 ToolTip.delay: 500
                                 ToolTip.text: qsTr("Remote host port. This is the physical TCP port to use. Default is 22, but some servers can have SSH listen on a different port.")
-                                placeholderText: qsTr("22")
                                 onValueModified: root.setRowField(index, "port", value)
                             }
                             TextField {
