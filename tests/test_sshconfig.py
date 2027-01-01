@@ -111,6 +111,84 @@ class MergeTest(unittest.TestCase):
         self.assertIn("Host *", stripped)
 
 
+class InSyncTest(unittest.TestCase):
+    """Whether ~/.ssh/config holds what Apply would write (Apply blinks if not)."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = Path(self.tmp.name) / "config"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def apply(self, hosts):
+        result = sshconfig.apply_config(hosts, KEY_USER, config_path=self.cfg,
+                                        backup_path=str(self.cfg) + ".bak",
+                                        validator=lambda path: (True, ""), probe=lambda kw: True)
+        self.assertTrue(result.ok, result.message)
+
+    def in_sync(self, hosts, **kwargs):
+        return sshconfig.in_sync(hosts, KEY_USER, config_path=self.cfg, **kwargs)
+
+    def test_in_sync_right_after_apply(self):
+        self.cfg.write_text(USER_CONFIG, encoding="utf-8")
+        self.apply(HOSTS_RICH)
+        self.assertTrue(self.in_sync(HOSTS_RICH))
+        # Rows that are off are not written, so they do not count.
+        off = HostEntry(host="spare", user="x", port=22, enabled=False)
+        self.assertTrue(self.in_sync(HOSTS_RICH + [off]))
+
+    def test_any_change_that_apply_would_write_is_out_of_sync(self):
+        self.apply(HOSTS)
+        import dataclasses
+        for change in (dict(port=2223), dict(user="carol"), dict(hostname="198.51.100.1"),
+                       dict(remark="new"), dict(enabled=False), dict(host="box9")):
+            changed = [dataclasses.replace(HOSTS[0], **change), HOSTS[1]]
+            self.assertFalse(self.in_sync(changed), change)
+        self.assertFalse(self.in_sync(list(reversed(HOSTS))))   # order is written too
+        self.assertFalse(self.in_sync(HOSTS[:1]))               # a host removed
+        self.assertFalse(self.in_sync(HOSTS, password_auth=False))  # other auth lines
+
+    def test_edits_to_the_file_itself_count(self):
+        self.apply(HOSTS)
+        text = self.cfg.read_text(encoding="utf-8")
+        self.cfg.write_text(text.replace("    Port 2222\n", "    Port 2299\n"), encoding="utf-8")
+        self.assertFalse(self.in_sync(HOSTS))
+        # Outside the block is the user's own: no effect.
+        self.apply(HOSTS)
+        self.cfg.write_text(self.cfg.read_text(encoding="utf-8") + "Host extra\n", encoding="utf-8")
+        self.assertTrue(self.in_sync(HOSTS))
+        # CRLF line ends are still the same block.
+        self.cfg.write_text(self.cfg.read_text(encoding="utf-8").replace("\n", "\r\n"), encoding="utf-8")
+        self.assertTrue(self.in_sync(HOSTS))
+
+    def test_no_block(self):
+        off = [HostEntry(host="spare", user="x", port=22, enabled=False)]
+        self.assertTrue(self.in_sync([]))      # no file, nothing to write
+        self.assertTrue(self.in_sync(off))
+        self.assertFalse(self.in_sync(HOSTS))
+        self.cfg.write_text(USER_CONFIG, encoding="utf-8")
+        self.assertTrue(self.in_sync(off))
+        self.assertFalse(self.in_sync(HOSTS))
+        # Apply with nothing on still writes an (empty) block: in sync too.
+        self.apply(off)
+        self.assertTrue(self.in_sync(off))
+
+    def test_broken_or_doubled_blocks_are_out_of_sync(self):
+        block = render()
+        self.cfg.write_text(block + "\n" + block, encoding="utf-8")
+        self.assertFalse(self.in_sync(HOSTS))
+        self.cfg.write_text(block.replace(sshconfig.CONFIG_END + "\n", ""), encoding="utf-8")
+        self.assertFalse(self.in_sync(HOSTS))
+
+    def test_unreadable_is_out_of_sync(self):
+        self.cfg.mkdir()  # reading a directory fails
+        self.assertFalse(self.in_sync([]))
+
+
 class ApplyTest(unittest.TestCase):
     def setUp(self):
         import tempfile

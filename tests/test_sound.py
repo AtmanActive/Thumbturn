@@ -86,7 +86,8 @@ class GateSoundTest(unittest.TestCase):
                                _persist=mock.Mock(return_value=True),
                                _persist_gate_state=mock.Mock(return_value=False),
                                gateChanged=mock.Mock(), _sound_error_logged="",
-                               _refresh_tamper_report=mock.Mock())
+                               _refresh_tamper_report=mock.Mock(),
+                               _refresh_ssh_servers=mock.Mock())
         fake._play_gate_sound = lambda armed: backend.Backend._play_gate_sound(fake, armed)
         return fake
 

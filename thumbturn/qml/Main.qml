@@ -4,10 +4,10 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: window
-    width: 980
+    width: 1200
     height: 660
     // 940: the Remotes row (fields + Send/Check/Remove key + Test) needs ~936 px.
-    minimumWidth: 940
+    minimumWidth: 1040
     minimumHeight: 560
     visible: false
     title: qsTr("Thumbturn")

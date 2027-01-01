@@ -87,6 +87,51 @@ def strip_managed_block(text: str) -> str:
     return "".join(out)
 
 
+def managed_blocks(text: str) -> list[str]:
+    """The thumbturn-managed blocks in *text*, markers included, each ending
+    with a newline (as render_block writes them)."""
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in text.splitlines():
+        stripped = line.rstrip("\r")
+        if stripped == CONFIG_BEGIN:
+            current = [stripped]
+        elif current is not None:
+            current.append(stripped)
+            if stripped == CONFIG_END:
+                blocks.append("\n".join(current) + "\n")
+                current = None
+    if current is not None:  # no END marker: not a block Thumbturn wrote
+        blocks.append("\n".join(current) + "\n")
+    return blocks
+
+
+def in_sync(
+    hosts: list[HostEntry],
+    key_user: str,
+    config_path: os.PathLike | str | None = None,
+    password_auth: bool = True,
+    kbd_interactive: bool = True,
+) -> bool:
+    """True when the ssh config already holds exactly the block Apply would
+    write for *hosts* (only enabled ones count). No block at all matches a
+    list with nothing enabled. Unreadable, several blocks: not in sync."""
+    cfg = Path(config_path) if config_path else paths.ssh_config_path()
+    enabled = [h for h in hosts if h.enabled]
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        text = ""
+    except OSError:
+        return False
+    blocks = managed_blocks(text)
+    if not blocks:
+        return not enabled
+    if len(blocks) > 1:
+        return False
+    return blocks[0] == render_block(enabled, key_user, password_auth, kbd_interactive)
+
+
 def merge_config(
     existing: str,
     hosts: list[HostEntry],

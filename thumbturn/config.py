@@ -7,6 +7,7 @@ surface a real message instead of silently running with garbage.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import paths
+from .sshserver import SshServerInfo
 
 CONFIG_VERSION = 1
 
@@ -71,6 +73,43 @@ KEY_STATUSES = (KEY_UNKNOWN, KEY_PRESENT, KEY_ABSENT)
 KEY_FINGERPRINT_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 
 
+# Per-remote IP limit for the key (Send key writes from="...",restrict,pty):
+# blank, or a comma-separated list of IP addresses and CIDR networks.
+SOURCE_IP_MAX_ITEMS = 16
+# key_source_ip when the key is on the remote with other options than
+# Thumbturn expected (found by Check key): Send key is due.
+KEY_SOURCE_OTHER = "?"
+
+
+def normalize_source_ip(text: str | None) -> tuple[str, str]:
+    """(normalized value, "") or (original text, error). Blank is valid (no
+    limit). Each item is an IPv4/IPv6 address or a CIDR network without
+    host bits set (sshd rejects a from= entry like 192.0.2.5/24)."""
+    raw = (text or "").strip()
+    if not raw:
+        return "", ""
+    items = [part.strip() for part in raw.split(",")]
+    if len(items) > SOURCE_IP_MAX_ITEMS:
+        return raw, f"at most {SOURCE_IP_MAX_ITEMS} addresses"
+    out: list[str] = []
+    for item in items:
+        if not item:
+            return raw, "empty item in the list"
+        try:
+            if "/" in item:
+                value = str(ipaddress.ip_network(item, strict=True))
+            else:
+                value = str(ipaddress.ip_address(item))
+        except ValueError as exc:
+            if "/" in item and "host bits set" in str(exc):
+                return raw, f"{item}: host bits set (use the network address, e.g. {ipaddress.ip_network(item, strict=False)})"
+            return raw, f"{item}: not an IP address or CIDR network"
+        if "%" in value:
+            return raw, f"{item}: zone IDs are not allowed"
+        out.append(value)
+    return ",".join(out), ""
+
+
 @dataclass
 class HostEntry:
     host: str
@@ -81,6 +120,16 @@ class HostEntry:
     remark: str = ""
     key_status: str = KEY_UNKNOWN
     key_fingerprint: str = ""
+    # The SSH server's identification string, last read from this remote's
+    # address:port (Check key, gate open, gate close). Read-only in the UI.
+    ssh_server: SshServerInfo | None = None
+    # IP limit for the key on this remote (blank: none). Send key writes
+    # it as from="...",restrict,pty in front of the key.
+    use_my_source_ip: str = ""
+    # The IP limit the key on the remote is known to carry, with key_status
+    # "present": "" none, an address list, or KEY_SOURCE_OTHER. Send key
+    # flashes while it differs from use_my_source_ip.
+    key_source_ip: str = ""
 
     def __post_init__(self) -> None:
         self.hostname = (self.hostname or "").strip()
@@ -94,6 +143,23 @@ class HostEntry:
         if self.key_status == KEY_UNKNOWN or not self.key_fingerprint:
             self.key_status = KEY_UNKNOWN
             self.key_fingerprint = ""
+        value, error = normalize_source_ip(self.use_my_source_ip)
+        self.use_my_source_ip = value if not error else (self.use_my_source_ip or "").strip()
+        self.key_source_ip = self._clean_key_source(self.key_source_ip)
+        if self.key_status != KEY_PRESENT:
+            self.key_source_ip = ""
+        # A reading belongs to the server it was read from: dropped when the
+        # remote now points somewhere else.
+        if self.ssh_server is not None and self.ssh_server.target() != self.ssh_target():
+            self.ssh_server = None
+
+    @staticmethod
+    def _clean_key_source(value) -> str:
+        value = (value or "").strip() if isinstance(value, str) else ""
+        if value in ("", KEY_SOURCE_OTHER):
+            return value
+        normalized, error = normalize_source_ip(value)
+        return KEY_SOURCE_OTHER if error else normalized
 
     def key_status_for(self, fingerprint: str | None) -> str:
         """The key status as it applies to the key with ``fingerprint``
@@ -108,6 +174,11 @@ class HostEntry:
         HostName when set, else the Host alias, lower-cased."""
         address = (self.hostname or "").strip() or (self.host or "").strip()
         return (self.user or "").strip(), int(self.port), address.lower()
+
+    def ssh_target(self) -> tuple[str, int]:
+        """(address, port) of the SSH server: the same address as key_target."""
+        _user, port, address = self.key_target()
+        return address, port
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -139,6 +210,9 @@ class HostEntry:
         else:
             if port < 1 or port > 65535:
                 errors.append(f"host {host!r}: port {port} is outside 1..65535")
+        _value, ip_error = normalize_source_ip(self.use_my_source_ip)
+        if ip_error:
+            errors.append(f"host {host!r}: IP limit: {ip_error}")
         return errors
 
     def to_dict(self) -> dict:
@@ -151,6 +225,9 @@ class HostEntry:
             "remark": sanitize_remark(self.remark),
             "key_status": self.key_status,
             "key_fingerprint": self.key_fingerprint,
+            "ssh_server": self.ssh_server.to_dict() if self.ssh_server else None,
+            "use_my_source_ip": self.use_my_source_ip,
+            "key_source_ip": self.key_source_ip,
         }
 
     @classmethod
@@ -167,6 +244,9 @@ class HostEntry:
                 remark=str(data.get("remark", "")),
                 key_status=str(data.get("key_status", KEY_UNKNOWN)),
                 key_fingerprint=str(data.get("key_fingerprint", "") or ""),
+                ssh_server=SshServerInfo.from_dict(data.get("ssh_server")),
+                use_my_source_ip=str(data.get("use_my_source_ip", "") or ""),
+                key_source_ip=str(data.get("key_source_ip", "") or ""),
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"hosts[{index}]: {exc}") from exc

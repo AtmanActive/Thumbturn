@@ -115,6 +115,8 @@ class BackendExportImportTest(unittest.TestCase):
                                _current_key_fingerprint=lambda: FP)
         fake._local_path = backend.Backend._local_path
         fake.keyStatusFor = lambda u, p, a: backend.Backend.keyStatusFor(fake, u, p, a)
+        fake.keySourceIpFor = lambda u, p, a: backend.Backend.keySourceIpFor(fake, u, p, a)
+        fake._known_ssh_server = lambda t: backend.Backend._known_ssh_server(fake, t)
         return fake
 
     def test_export_then_import_by_url(self):

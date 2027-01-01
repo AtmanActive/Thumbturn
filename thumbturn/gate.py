@@ -353,6 +353,9 @@ class TamperReport:
             lines.append(f"{h.get('target', '?')}: {STATUS_TEXT.get(status, status)}")
             if h.get("detail"):
                 lines.append(f"    {h['detail']}")
+            if h.get("ssh_server_before") and h.get("ssh_server"):
+                lines.append(f"    SSH server changed while the gate was open: "
+                             f"{h['ssh_server_before']} → {h['ssh_server']}")
             for a in h.get("added", []):
                 lines.append(f"    added to {a.get('file', '?')}: {a.get('key', '?')}"
                              + (" (Thumbturn's key)" if a.get("thumbturn") else ""))

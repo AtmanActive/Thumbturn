@@ -112,7 +112,7 @@ From the repository root:
 sudo ./bootstrap.sh
 ```
 
-It is idempotent so you can re-run it safely.
+It is idempotent so you can re-run it safely. **Re-run it after every update of your checkout:** Setup installs the helper scripts and units from the copy the bootstrap made in `/usr/local/lib/thumbturn`, never from your folder, so until you do, the Setup tab shows them as out of date and its buttons cannot fix that. (The .deb package does this on every upgrade.)
 
 What it installs (all root-owned):
 
@@ -171,9 +171,31 @@ Either way, completing Setup creates the `ssh-for-ai` system account (default; c
 
 Once Setup is green, the **Remotes** tab manages the hosts that will be exported to `~/.ssh/config` (a marked managed block; your own entries are preserved, and a one-time backup is kept at `~/.ssh/config.thumbturn-bak`).
 
-Tick rows in the Sel column to work on them: **Remove selected**, **Move up** and **Move down** act on the selected rows only. Moving rows changes their order in `~/.ssh/config` once you Save or Apply, which matters because ssh uses the first matching Host entry. 
+Each remote is a block. On the left is its number: click it to select the row (the row is tinted, click again to deselect). Next to it are the **Remark** and, under it, **ON** / **OFF** (lit ON when the remote is on, that is, gets an entry in `~/.ssh/config` at Apply; click to switch; a remote that is OFF has its other fields dimmed, though they stay editable) and **Test**. To the right, the first line says where to connect (host alias, host address, port, username) and the key's **IP limit** and the second shows the key and what was found there: the key status, **Send key**, **Check key** and **Remove key**, then the SSH server. There is no header line: hover over a field to see its name.
+
+Select rows to work on them: **Remove selected**, **Move up** and **Move down** act on the selected rows only. Moving rows changes their order in `~/.ssh/config` once you Apply, which matters because ssh uses the first matching Host entry. 
+
+**Save** only stores the table; **Apply** stores it and writes it to `~/.ssh/config`. While the two differ, **Apply** writes the Remotes table's state to your `~/.ssh/config`.
  
-Each row's **Test** button opens a terminal (Konsole) with `ssh user@alias`, so the alias's entry in `~/.ssh/config` applies exactly as it does for an AI agent: with the gate open you should get in without a password, and with it closed ssh should ask for the remote password. 
+**IP limit** (optional, blank by default) limits the key on that remote to connections from one source address, which would prevent anyone who could steal the key to use it from their own computer. Type the address the remote sees you coming from (behind NAT, your public address; through a jump host, the jump host's), or several, comma-separated; CIDR networks such as `198.51.100.0/24` work too. When used, **Send key** writes the key line as
+
+```
+from="203.0.113.7",restrict,pty ssh-ed25519 AAAA... thumbturn_ed25519
+```
+
+`from=` is the limit; `restrict` also turns off port, agent and X11 forwarding and `~/.ssh/rc` for this key, and `pty` keeps interactive terminals working. These options need OpenSSH 7.2 or newer on the remote (other SSH servers may reject the line, so the key stops working: run **Test** after sending). Send key keeps exactly one line for this machine's key: if one is there already with other options (or none), it is replaced, with a backup in `~/.ssh/authorized_keys.thumbturn-bak`. If you set the IP limit blank again, it goes back to a plain line. **Check key** also tells whether the key there carries the row's IP limit. Thumbturn remembers which limit the key on each remote has, and **Send key** starts flashing if the key is there but the row's IP limit says otherwise. Click it to bring the remote in line. The IP limit is saved with the remote and exported.
+
+Each row's **Test** button opens a terminal (Konsole) with `ssh user@alias`, so the alias's entry in `~/.ssh/config` applies exactly as it does for an AI agent: with the gate open you should get in without a password, and with it closed ssh should ask for the remote password. The message `Load key "...": error in libcrypto` is expected when the gate is closed.
+
+
+The read-only **SSH server** field shows which SSH server each remote runs, such as `OpenSSH 9.6p1`. Hover over it for the rest: the full identification string (`SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`), the software and version, the lineage (for example OpenSSH portable, packaged by Ubuntu), the SSH protocol, and when and how it was read. Every SSH server sends this string first, before any login, so reading it needs no password. It is read on:
+
+- **Check key**, straight from the row's address and port
+- every time the gate opens and every time it closes, for every enabled remote, right before the tamper check reads its `authorized_keys` (see [When the gate closes](#when-the-gate-closes)).
+
+The last reading of each remote is saved in the config, written to exported files and read back on import. It is what the server says about itself, and a server can announce anything, so it is information, not proof. Reading it connects directly to the address and port, so a remote reachable only through a jump host shows "—".
+
+Top right, next to the **SSH Remotes** title, is the same information for this machine: its SSH client, the `ssh` that the connections to the remotes start from (for example `This machine: OpenSSH 10.0p2`, with the details on hover, plus the crypto library it was built with). It is read once, with `ssh -V`, when Thumbturn starts, and logged; it is not saved.
 
 The **Gate** tab (also in the tray icon menu) arms/disarms password-less access, permanently or on a 1–1800 minute timer. Below its status banner is one row of large buttons: **STOP** (closes the gate at once, no confirmation and no password, then ends the connections it let in and checks the remotes), **START: 5m**, **START: 30m**, **START: 3h**, a minutes field with its own **START**, and **OPEN** (no time limit; asks to confirm). A successful action shows only in the banner, and a failure is shown in red under the buttons. They are greyed out until Setup is complete and while a gate command is running. Arming authenticates as the desktop user via polkit (`auth_self` — your own password), while disarming needs no password (fail-closed). Under the buttons, a line sums up what the last close found; **Details…** lists it.
 
@@ -196,11 +218,11 @@ YYYY-MM-DD HH:MM:SS: [component] message
 
 The components are:
 
-- `thumbturn-app`: the desktop app. It logs start and exit, options, remotes saved or applied, setup steps, arm and disarm requests, key actions and their results, and gate state changes it notices (such as a timer that expired).
+- `thumbturn-app`: the desktop app. It logs start and exit, options, remotes saved or applied, setup steps, arm and disarm requests, key actions and their results, SSH servers read on Check key (and any new identification string it is told about), and gate state changes it notices (such as a timer that expired).
 - `thumbturn-admin`: the privileged Setup helper. It logs each step and each file or system change it makes.
 - `thumbturn-arm`, `thumbturn-disarm`, `thumbturn-grant-socket` and `thumbturn-agent-run`: the helper scripts.
 - `thumbturn-gate-track`: which network connections were recorded for a signature, signatures withheld, and the connections ended when the gate closed (see [When the gate closes](#when-the-gate-closes)).
-- `thumbturn-tamper-check`: the remotes' `authorized_keys` read when the gate opened and compared when it closed, with every key added or removed meanwhile (by fingerprint) and what was done about it.
+- `thumbturn-tamper-check`: the remotes' `authorized_keys` read when the gate opened and compared when it closed, with every key added or removed meanwhile (by fingerprint) and what was done about it, and each remote's SSH server identification string (or why it could not be read).
 - `thumbturn-logd`: entries it refused (see below).
 - `thumbturn-gate`: one entry when a connection through the open gate opens and one when it closes. The open entry names who connected: process ID, user, command line and parent process, for example `ssh pc@host` started by your AI agent. The close entry gives the duration and which agent requests passed, such as `list keys ×1, sign ×1` and `signature ×1`. Only message types are logged, never their contents. A connection cut by a gate disarm is marked as cut. Requests the gate refuses get a `refused:` entry (see [Gate allow-list](#gate-allow-list)).
 - `thumbturn-agent.service` and `thumbturn-gate.service`: the systemd units, which log when they start and stop, with the result.
@@ -277,10 +299,11 @@ Closing the gate happens in three steps, in this order:
 
 1. **Close.** The gate socket is removed at once, so no new signature can be made.
 2. **Sever.** Every process that still holds a network connection the gate gave a signature for is ended (SIGTERM, then SIGKILL after 3 s). Logging in is not all a signature can buy: an ssh with `ControlMaster`/`ControlPersist` keeps a master connection open in the background, so new sessions can use it without a new signature, and `ssh -f` forks a copy that keeps a tunnel open. Each of these holds the same network connection as the ssh that logged in, so it is found and ended too. Ending a master ends every session using it. This includes ssh sessions you opened yourself while the gate was open.
-3. **Check.** When the gate opened, before anyone could use the key, `thumbturn-tamper-check` read `~/.ssh/authorized_keys` and `~/.ssh/authorized_keys2` on every enabled remote. With nothing from the open window left running, it reads them again and compares:
+3. **Check.** When the gate opened, before anyone could use the key, `thumbturn-tamper-check` read `~/.ssh/authorized_keys` and `~/.ssh/authorized_keys2` on every enabled remote, each right after reading the SSH server's identification string. With nothing from the open window left running, it reads both again and compares:
    - A key added while the gate was open, other than Thumbturn's own, is treated as tampering. It is **removed**. A copy of the file as it was, `authorized_keys.thumbturn-tamper-bak.<date>`, stays next to it on the remote. The app shows a dialog and a desktop notification.
    - A key removed meanwhile is reported, not put back.
    - A remote that cannot be reached now is reported as not checked.
+   - An SSH server that now identifies itself differently (upgraded, or replaced) is reported and logged. This alone raises no alert.
    - Otherwise the app shows a short "remotes unchanged" note.
 
    The check signs in as the key account with the key file itself, not through the gate. It uses no ssh config, and accepts only the host keys in your `~/.ssh/known_hosts` as they were when the gate opened. Every finding goes to the audit log by key fingerprint. Opening an already open gate (a new deadline) keeps the first reading. If the computer restarted while the gate was open, the next opening checks the old window first.
@@ -315,7 +338,7 @@ It asks for your sudo password for the system parts. `sudo ./uninstall.sh` also 
 
 - **The app:** quits it if it is running.
 - **The gate and units:** closes the gate and its timer, then stops and removes `thumbturn-agent.service`, `thumbturn-gate.service`, `thumbturn-log.socket` and `thumbturn-log@.service`.
-- **System files:** the helper scripts in `/usr/local/sbin`, `/usr/local/lib/thumbturn`, the polkit actions and rule, the audit log, `/etc/thumbturn.env`, `/run/thumbturn` (the lock, the gate's session records and the last tamper report) and `/var/lib/thumbturn` (the tamper check's reading of the remotes).
+- **System files:** the helper scripts in `/usr/local/sbin`, `/usr/local/lib/thumbturn`, the polkit actions and rule, the audit log, `/etc/thumbturn.env`, `/run/thumbturn` (the lock, the gate's session records, the last tamper report and the SSH servers read when the gate opened and closed) and `/var/lib/thumbturn` (the tamper check's reading of the remotes).
 - **The key account:** only if you type `yes` when it asks (see below).
 - **Your ssh config:** Thumbturn's managed block only. The rest of `~/.ssh/config` stays as it was, and a timestamped backup of the old file is kept next to it as `config.thumbturn-uninstall-bak.<date>`.
 - **Your own files:** `~/.config/Thumbturn`, `~/.cache/Thumbturn`, `~/.local/state/Thumbturnstaterc` (the file dialog's recent folders), the runtime folder `/run/user/<uid>/Thumbturn`, the autostart and menu entries, the icon, and `~/.ssh/config.thumbturn-bak`.

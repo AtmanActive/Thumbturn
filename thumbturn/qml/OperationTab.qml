@@ -21,6 +21,7 @@ Item {
     property string pendingHostname: ""
     property string pendingUser: ""
     property int pendingPort: 22
+    property string pendingSourceIp: ""   // normalized IP limit ("" none)
 
     // "user@address" shown in the Send/Remove key dialogs.
     readonly property string pendingTarget: root.pendingUser + "@"
@@ -31,6 +32,7 @@ Item {
         root.pendingHostname = row.hostname.trim()
         root.pendingUser = row.user.trim()
         root.pendingPort = row.port
+        root.pendingSourceIp = backend.sourceIpCheck(row.useMySourceIp).value
     }
 
     function loadFromBackend() {
@@ -50,13 +52,23 @@ Item {
                 port: arr[i].port,
                 remark: arr[i].remark || "",
                 enabled: arr[i].enabled,
-                keyStatus: arr[i].key_status || "unknown"
+                keyStatus: arr[i].key_status || "unknown",
+                // IP limit for the key (as typed), and the one the key on
+                // the remote is known to carry ("?" other options).
+                useMySourceIp: arr[i].use_my_source_ip || "",
+                keySourceIp: arr[i].key_source_ip || "",
+                // The SSH server last read from the row's address:port
+                // (read-only; kept as JSON, as ListModel roles are flat).
+                sshServer: arr[i].ssh_server ? JSON.stringify(arr[i].ssh_server) : "",
+                sshFor: arr[i].ssh_server ? arr[i].ssh_server.address + ":" + arr[i].ssh_server.port : "",
+                sshSummary: arr[i].ssh_summary || "",
+                sshDetails: arr[i].ssh_details || ""
             })
         }
     }
 
     // unsaved_changes: the table differs from what was last loaded or saved.
-    // Only the saved fields count (not the Sel ticks or key statuses), so
+    // Only the saved fields count (not the row selection, key statuses or SSH servers), so
     // undoing an edit by hand makes the table clean again.
     property string savedSnapshot: ""
     property bool unsavedChanges: false
@@ -65,7 +77,7 @@ Item {
         var rows = []
         for (var i = 0; i < hostModel.count; i++) {
             var r = hostModel.get(i)
-            rows.push([r.host, r.hostname, r.user, r.port, r.remark, r.enabled])
+            rows.push([r.host, r.hostname, r.user, r.port, r.remark, r.enabled, r.useMySourceIp])
         }
         return JSON.stringify(rows)
     }
@@ -82,6 +94,30 @@ Item {
     function modelChanged() {
         root.updateSelection()
         root.updateUnsaved()
+        root.updateApplied()
+    }
+
+    // appliedInSync: ~/.ssh/config holds what Apply would write for the
+    // table as it is now (saved or not). Checked against the file itself,
+    // so edits made to it elsewhere count too. While false, Apply blinks:
+    // Test, and the AI agents, still get the old entries.
+    property bool appliedInSync: true
+
+    // Fixed widths shared by the Remotes header and rows.
+    readonly property int numberWidth: 30   // the row's select toggle
+    readonly property int remarkWidth: 85   // block A: Remark, then ON and Test
+    readonly property int keyStatusWidth: 28
+
+    function updateApplied() {
+        root.appliedInSync = backend.hostsInSyncWithSshConfig(collectJson())
+    }
+
+    // The file can change without this page (by hand, a restore, uninstall).
+    Timer {
+        interval: 3000
+        repeat: true
+        running: true
+        onTriggered: root.updateApplied()
     }
 
     // Selection state for Remove selected / Move up / Move down. ListModel
@@ -141,7 +177,10 @@ Item {
                 port: r.port,
                 remark: r.remark,
                 enabled: r.enabled,
-                key_status: r.keyStatus
+                key_status: r.keyStatus,
+                use_my_source_ip: r.useMySourceIp,
+                key_source_ip: r.keySourceIp,
+                ssh_server: r.sshServer ? JSON.parse(r.sshServer) : null
             })
         }
         return JSON.stringify(rows)
@@ -154,18 +193,27 @@ Item {
         return row.user.trim() + "@" + address.toLowerCase() + ":" + row.port
     }
 
+    // The SSH server belongs to address:port, matching HostEntry.ssh_target().
+    function sshTarget(row) {
+        var address = (row.hostname || "").trim() || (row.host || "").trim()
+        return address.toLowerCase() + ":" + row.port
+    }
+
     // Edit a row field; when that points the row at another remote, its
     // key status no longer applies.
     function setRowField(index, role, value) {
         var before = keyTarget(hostModel.get(index))
         hostModel.setProperty(index, role, value)
-        if (keyTarget(hostModel.get(index)) !== before)
+        if (keyTarget(hostModel.get(index)) !== before) {
             hostModel.setProperty(index, "keyStatus", "unknown")
+            hostModel.setProperty(index, "keySourceIp", "")
+        }
     }
 
     function applyResult(result) {
         if (result.saved)
             root.markSaved()
+        root.updateApplied()
         root.statusOk = result.ok
         // A message the backend already showed as a toast clears the line.
         root.statusMessage = result.toasted ? "" : result.message
@@ -185,6 +233,22 @@ Item {
                 var address = (r.hostname || "").trim() || (r.host || "").trim()
                 hostModel.setProperty(i, "keyStatus",
                     backend.keyStatusFor(r.user.trim(), r.port, address))
+                hostModel.setProperty(i, "keySourceIp",
+                    backend.keySourceIpFor(r.user.trim(), r.port, address))
+            }
+        }
+        // A new reading of an SSH server (Check key, gate open or close):
+        // every row pointing at that address:port shows it.
+        function onSshServerUpdated(address, port, fieldsJson) {
+            var f = JSON.parse(fieldsJson)
+            var target = address + ":" + port
+            for (var i = 0; i < hostModel.count; i++) {
+                if (sshTarget(hostModel.get(i)) !== target)
+                    continue
+                hostModel.setProperty(i, "sshServer", JSON.stringify(f.ssh_server))
+                hostModel.setProperty(i, "sshFor", target)
+                hostModel.setProperty(i, "sshSummary", f.ssh_summary)
+                hostModel.setProperty(i, "sshDetails", f.ssh_details)
             }
         }
         function onKeyStatusUpdated(user, port, address, status) {
@@ -192,6 +256,13 @@ Item {
             for (var i = 0; i < hostModel.count; i++) {
                 if (keyTarget(hostModel.get(i)) === target)
                     hostModel.setProperty(i, "keyStatus", status)
+            }
+        }
+        function onKeySourceIpUpdated(user, port, address, source) {
+            var target = user + "@" + address + ":" + port
+            for (var i = 0; i < hostModel.count; i++) {
+                if (keyTarget(hostModel.get(i)) === target)
+                    hostModel.setProperty(i, "keySourceIp", source)
             }
         }
     }
@@ -251,15 +322,43 @@ Item {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 2
-                Label {
+                RowLayout {
                     Layout.fillWidth: true
-                    text: qsTr("SSH hosts")
-                    font.pixelSize: 18
-                    font.bold: true
-                    wrapMode: Text.WordWrap
+                    spacing: 12
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("SSH Remotes")
+                        font.pixelSize: 18
+                        font.bold: true
+                        wrapMode: Text.WordWrap
+                    }
+                    // This machine's SSH client (read once at start), in the
+                    // same short form as the SSH server column; details on hover.
+                    Label {
+                        id: localSshLabel
+                        objectName: "localSshLabel"
+                        Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                        horizontalAlignment: Text.AlignRight
+                        text: qsTr("This machine: %1").arg(backend.localSshSummary)
+                        opacity: 0.9
+                        HoverHandler { id: localSshHover }
+                        ToolTip.visible: localSshHover.hovered
+                        ToolTip.delay: 300
+                        ToolTip.text: backend.localSshDetails
+                    }
+                }
+                // Rule between the title line and the text below it.
+                Rectangle {
+                    objectName: "titleRule"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    Layout.topMargin: 2
+                    Layout.bottomMargin: 4
+                    color: palette.windowText
+                    opacity: 0.35
                 }
                 Label {
-                    text: qsTr("Hosts that have “on” ticked will get an entry in ~/.ssh/config. "
+                    text: qsTr("Hosts switched ON get an entry in ~/.ssh/config (click a row's number to select it). "
                                + "The existing config (if any) is merged in. "
                                + "For Thumbturn to work, the remote user@host needs to have thumbturn public key in SSH authorized_keys. "
                                + "You can use the buttons Send key, Check key and Remove key to install, verify or remove the key over SSH using remote password.")
@@ -270,28 +369,23 @@ Item {
             }
         }
 
-        // Table header
-        // Column widths are shared by the header and the rows (keep in sync):
-        // the four text columns shrink toward their minimum on narrow
-        // windows; everything else has a fixed width. The header gets the
-        // rows' 4px inner margin so the columns line up.
-        RowLayout {
+        // Rule between the page's intro and the table (as under the title).
+        Rectangle {
+            objectName: "tableRule"
             Layout.fillWidth: true
-            Layout.leftMargin: 4
-            Layout.rightMargin: 4
-            spacing: 8
-            Label { Layout.preferredWidth: 34; text: qsTr("Sel") }
-            Label { Layout.preferredWidth: 40; text: qsTr("On") }
-            Label { Layout.fillWidth: true; Layout.preferredWidth: 160; Layout.minimumWidth: 90; elide: Text.ElideRight; text: qsTr("Host alias"); font.bold: true }
-            Label { Layout.fillWidth: true; Layout.preferredWidth: 180; Layout.minimumWidth: 100; elide: Text.ElideRight; text: qsTr("Host address"); font.bold: true }
-            Label { Layout.fillWidth: true; Layout.preferredWidth: 130; Layout.minimumWidth: 70; elide: Text.ElideRight; text: qsTr("Username"); font.bold: true }
-            Label { Layout.preferredWidth: 66; text: qsTr("Port"); font.bold: true }
-            Label { Layout.fillWidth: true; Layout.preferredWidth: 160; Layout.minimumWidth: 60; elide: Text.ElideRight; text: qsTr("Remark"); font.bold: true }
-            // Spacer over the key-status icon and the Send / Check / Remove key
-            // and Test buttons (widths + spacing).
-            Item { Layout.preferredWidth: 28 + 84 + 88 + 92 + 56 + 4 * 8 }
+            Layout.preferredHeight: 1
+            Layout.topMargin: 2
+            Layout.bottomMargin: 2
+            color: palette.windowText
+            opacity: 0.35
         }
 
+        // Each row:
+        //   | # |  Remark   | B: alias, address, port, user   |
+        //   |   | [ON][Test]| C: key, key buttons, SSH server |
+        // "#" is the row's select toggle, spanning the row; block A has a
+        // fixed width; B and C fill the rest, their text fields shrinking
+        // toward their minimum on narrow windows. Hover a field for its name.
         ListView {
             id: hostList
             Layout.fillWidth: true
@@ -301,162 +395,316 @@ Item {
             spacing: 4
 
             delegate: Rectangle {
+                id: rowCard
                 width: hostList.width
-                height: 44
+                height: rowLayout.implicitHeight + 8
                 radius: 4
                 color: model.selected ? Qt.rgba(0.2, 0.5, 0.9, 0.15) : "transparent"
                 border.color: Qt.rgba(0.5, 0.5, 0.5, 0.25)
 
                 RowLayout {
+                    id: rowLayout
                     anchors.fill: parent
                     anchors.margins: 4
                     spacing: 8
 
-                    CheckBox {
-                        Layout.preferredWidth: 34
+                    // ---- The row number: selects the row (for Remove selected,
+                    // Move up and Move down) ----
+                    Button {
+                        objectName: "rowNumber"
+                        Layout.preferredWidth: root.numberWidth
+                        Layout.fillHeight: true
+                        padding: 0
+                        checkable: true
                         checked: model.selected
+                        text: index + 1
+                        font.bold: true
+                        font.pixelSize: 16
                         onToggled: hostModel.setProperty(index, "selected", checked)
-                    }
-                    CheckBox {
-                        Layout.preferredWidth: 40
-                        checked: model.enabled
-                        onToggled: hostModel.setProperty(index, "enabled", checked)
-                    }
-                    TextField {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 160
-                        Layout.minimumWidth: 90
-                        text: model.host
-                        placeholderText: qsTr("box1 or *.example.com")
-                        onTextEdited: root.setRowField(index, "host", text.trim())
-                    }
-                    TextField {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 180
-                        Layout.minimumWidth: 100
-                        text: model.hostname
-                        placeholderText: qsTr("192.0.2.10 (optional)")
-                        onTextEdited: root.setRowField(index, "hostname", text.trim())
-                    }
-                    TextField {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 130
-                        Layout.minimumWidth: 70
-                        text: model.user
-                        placeholderText: qsTr("remote user")
-                        onTextEdited: root.setRowField(index, "user", text.trim())
-                    }
-                    PlainSpinBox {
-                        Layout.preferredWidth: 66
-                        from: 1
-                        to: 65535
-                        value: model.port
-                        editable: true
-                        onValueModified: root.setRowField(index, "port", value)
-                    }
-                    TextField {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 160
-                        Layout.minimumWidth: 60
-                        text: model.remark
-                        placeholderText: qsTr("remark (optional)")
-                        onTextEdited: hostModel.setProperty(index, "remark", text)
-                    }
-                    // Key status: full strength when the key is known to be on
-                    // the remote, nearly invisible when absent or unknown.
-                    Item {
-                        id: keyStatusIcon
-                        objectName: "keyStatusIcon"
-                        readonly property bool present: model.keyStatus === "present"
-                        Layout.preferredWidth: 28
-                        Layout.preferredHeight: 28
-                        Image {
-                            anchors.centerIn: parent
-                            source: backend.tintedSvg("key-link", palette.windowText)
-                            sourceSize: Qt.size(16, 16)
-                            width: 16
-                            height: 16
-                            fillMode: Image.PreserveAspectFit
-                            opacity: keyStatusIcon.present ? 1.0 : 0.05
-                        }
-                        HoverHandler { id: keyStatusHover }
-                        ToolTip.visible: keyStatusHover.hovered
-                        ToolTip.text: model.keyStatus === "present"
-                            ? qsTr("Key is present on this remote")
-                            : model.keyStatus === "absent"
-                              ? qsTr("Key is not present on this remote")
-                              : qsTr("Unknown whether the key is present on this remote — use Check key")
-                    }
-                    Button {
-                        Layout.preferredWidth: 84
-                        text: qsTr("Send key")
-                        enabled: backend.setupReady
-                                 && model.host.trim().length > 0
-                                 && model.user.trim().length > 0
-                        ToolTip.visible: hovered && !enabled
-                        ToolTip.text: qsTr("Fill in host and user first")
-                        onClicked: {
-                            root.setPending(model)
-                            sendKeyDialog.open()
-                        }
-                    }
-                    Button {
-                        Layout.preferredWidth: 88
-                        text: qsTr("Check key")
-                        enabled: backend.setupReady
-                                 && model.host.trim().length > 0
-                                 && model.user.trim().length > 0
-                        ToolTip.visible: hovered && !enabled
-                        ToolTip.text: qsTr("Fill in host and user first")
-                        onClicked: {
-                            root.setPending(model)
-                            checkKeyDialog.open()
-                        }
-                    }
-                    Button {
-                        Layout.preferredWidth: 92
-                        text: qsTr("Remove key")
-                        enabled: backend.setupReady
-                                 && model.host.trim().length > 0
-                                 && model.user.trim().length > 0
-                        ToolTip.visible: hovered && !enabled
-                        ToolTip.text: qsTr("Fill in host and user first")
-                        onClicked: {
-                            root.setPending(model)
-                            removeKeyDialog.open()
-                        }
-                    }
-                    Button {
-                        id: testButton
-                        objectName: "testButton"
-                        Layout.preferredWidth: 56
-                        text: qsTr("Test")
-                        enabled: backend.setupReady
-                                 && model.host.trim().length > 0
-                                 && model.user.trim().length > 0
                         ToolTip.visible: hovered
-                        ToolTip.text: enabled
-                            ? qsTr("Open a terminal with ssh %1@%2 (by alias, so ~/.ssh/config applies)")
-                                .arg(model.user.trim()).arg(model.host.trim())
-                            : qsTr("Fill in host and user first")
-                        onClicked: backend.testConnection(model.host, model.user, model.enabled)
-                        // Gate-state border drawn over the style's own button,
-                        // which is left untouched. It traces the button's own
-                        // outline: Plasma's Breeze style (a QStyle-painted item,
-                        // no `radius`) draws it 1 px inside the button with a
-                        // ~4 px corner radius (measured on Debian 13 / Plasma 6);
-                        // QML styles expose their background's radius.
-                        Rectangle {
-                            readonly property bool styleHasRadius: testButton.background !== null
-                                                                   && testButton.background.radius !== undefined
-                            anchors.fill: parent
-                            anchors.margins: styleHasRadius ? 0 : 1
-                            z: 1
-                            radius: styleHasRadius ? testButton.background.radius : 4
-                            color: "transparent"
-                            border.width: 2
-                            border.color: root.gateColor
-                            opacity: testButton.enabled ? 1.0 : 0.4
+                        ToolTip.delay: 500
+                        ToolTip.text: checked ? qsTr("Selected: click to deselect this row")
+                                              : qsTr("Click to select this row (for Remove selected, Move up and Move down)")
+                    }
+                    // ---- A: Remark, then ON and Test ----
+                    ColumnLayout {
+                        Layout.preferredWidth: root.remarkWidth
+                        Layout.fillWidth: false  // layouts fill by default
+                        spacing: 4
+                        TextField {
+                            Layout.fillWidth: true
+                            text: model.remark
+                            placeholderText: qsTr("Remark")
+                            onTextEdited: hostModel.setProperty(index, "remark", text)
+                            ToolTip.visible: hovered && text.length > 0
+                            ToolTip.delay: 500
+                            ToolTip.text: qsTr("Remark: %1").arg(text)
+                        }
+                        RowLayout {
+                            spacing: 4
+                            // On: the remote gets an entry in ~/.ssh/config (at Apply).
+                            Button {
+                                objectName: "onButton"
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 1  // ON and Test split the width
+                                padding: 0
+                                checkable: true
+                                checked: model.enabled
+                                highlighted: checked
+                                text: checked ? qsTr("ON") : qsTr("OFF")
+                                onToggled: hostModel.setProperty(index, "enabled", checked)
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: checked
+                                    ? qsTr("On: this remote gets an entry in ~/.ssh/config when you Apply. Click to turn it off.")
+                                    : qsTr("Off: this remote gets no entry in ~/.ssh/config. Click to turn it on.")
+                            }
+                            Button {
+                                id: testButton
+                                objectName: "testButton"
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 1
+                                padding: 0
+                                text: qsTr("Test")
+                                enabled: backend.setupReady
+                                         && model.host.trim().length > 0
+                                         && model.user.trim().length > 0
+                                ToolTip.visible: hovered
+                                ToolTip.text: enabled
+                                    ? qsTr("Open a terminal with ssh %1@%2 (by alias, so ~/.ssh/config applies)")
+                                        .arg(model.user.trim()).arg(model.host.trim())
+                                    : qsTr("Fill in host and user first")
+                                onClicked: backend.testConnection(model.host, model.user, model.enabled)
+                                // Gate-state border drawn over the style's own button,
+                                // which is left untouched. It traces the button's own
+                                // outline: Plasma's Breeze style (a QStyle-painted item,
+                                // no `radius`) draws it 1 px inside the button with a
+                                // ~4 px corner radius (measured on Debian 13 / Plasma 6);
+                                // QML styles expose their background's radius.
+                                Rectangle {
+                                    readonly property bool styleHasRadius: testButton.background !== null
+                                                                           && testButton.background.radius !== undefined
+                                    anchors.fill: parent
+                                    anchors.margins: styleHasRadius ? 0 : 1
+                                    z: 1
+                                    radius: styleHasRadius ? testButton.background.radius : 4
+                                    color: "transparent"
+                                    border.width: 2
+                                    border.color: root.gateColor
+                                    opacity: testButton.enabled ? 1.0 : 0.4
+                                }
+                            }
+                        }
+                    }
+                    // A | B rule, the height of the row.
+                    Rectangle {
+                        Layout.preferredWidth: 1
+                        Layout.fillHeight: true
+                        color: Qt.rgba(0.5, 0.5, 0.5, 0.25)
+                    }
+
+                    ColumnLayout {
+                        objectName: "rowDetails"
+                        Layout.fillWidth: true
+                        spacing: 4
+                        // A remote that is off gets no ~/.ssh/config entry:
+                        // its B and C lines are dimmed (still editable).
+                        opacity: model.enabled ? 1.0 : 0.5
+
+                        // ---- B: where to connect ----
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            TextField {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 160
+                                Layout.minimumWidth: 90
+                                text: model.host
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: qsTr("Remote host alias. This is what your agents will use as the destination designation.")
+                                placeholderText: qsTr("box1 or *.example.com")
+                                onTextEdited: root.setRowField(index, "host", text.trim())
+                            }
+                            TextField {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 180
+                                Layout.minimumWidth: 100
+                                text: model.hostname
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: qsTr("Remote host address. This is the physical IP address or the DNS name of the remote.")
+                                placeholderText: qsTr("192.0.2.10 (optional)")
+                                onTextEdited: root.setRowField(index, "hostname", text.trim())
+                            }
+                            PlainSpinBox {
+                                Layout.preferredWidth: 66
+                                from: 1
+                                to: 65535
+                                value: model.port
+                                editable: true
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: qsTr("Remote host port. This is the physical TCP port to use. Default is 22, but some servers can have SSH listen on a different port.")
+                                placeholderText: qsTr("22")
+                                onValueModified: root.setRowField(index, "port", value)
+                            }
+                            TextField {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 130
+                                Layout.minimumWidth: 70
+                                text: model.user
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: qsTr("Remote host username")
+                                placeholderText: qsTr("remote user")
+                                onTextEdited: root.setRowField(index, "user", text.trim())
+                            }
+                            // IP limit: Send key writes it as from="...",restrict,pty.
+                            TextField {
+                                id: sourceIpField
+                                objectName: "sourceIpField"
+                                readonly property string ipError: backend.sourceIpCheck(model.useMySourceIp).error
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 130
+                                Layout.minimumWidth: 80
+                                text: model.useMySourceIp
+                                placeholderText: qsTr("IP limit")
+                                color: ipError.length > 0 ? "#c0392b" : palette.text
+                                onTextEdited: hostModel.setProperty(index, "useMySourceIp", text)
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: qsTr("Optionally limit the key to be valid from this source IP address only. Prevents someone that could steal your SSH keys from using them from their computer. Leave blank to make the access open to everyone, or type in the IP address that the remote will recognise you from.")
+                                    + (ipError.length > 0 ? "\n\n" + qsTr("Not valid: %1").arg(ipError) : "")
+                            }
+                        }
+
+                        // ---- C: what is there, and the key ----
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            // Key status: full strength when the key is known to be on
+                            // the remote, nearly invisible when absent or unknown.
+                            Item {
+                                id: keyStatusIcon
+                                objectName: "keyStatusIcon"
+                                readonly property bool present: model.keyStatus === "present"
+                                Layout.preferredWidth: root.keyStatusWidth
+                                Layout.preferredHeight: 28
+                                Image {
+                                    anchors.centerIn: parent
+                                    source: backend.tintedSvg("key-link", palette.windowText)
+                                    sourceSize: Qt.size(16, 16)
+                                    width: 16
+                                    height: 16
+                                    fillMode: Image.PreserveAspectFit
+                                    opacity: keyStatusIcon.present ? 1.0 : 0.05
+                                }
+                                HoverHandler { id: keyStatusHover }
+                                ToolTip.visible: keyStatusHover.hovered
+                                ToolTip.text: model.keyStatus === "present"
+                                    ? qsTr("Key is present on the remote")
+                                    : model.keyStatus === "absent"
+                                      ? qsTr("Key is not present on the remote")
+                                      : qsTr("Unknown whether the key is present on the remote. Use Check key to determine.")
+                            }
+                            Button {
+                                id: sendKeyButton
+                                objectName: "sendKeyButton"
+                                readonly property var ipCheck: backend.sourceIpCheck(model.useMySourceIp)
+                                // The key is on the remote, but not with the IP
+                                // limit in the row: sending it again updates it.
+                                readonly property bool resendDue: model.keyStatus === "present"
+                                                                  && ipCheck.error.length === 0
+                                                                  && ipCheck.value !== model.keySourceIp
+                                Layout.preferredWidth: 84
+                                text: qsTr("Send key")
+                                enabled: backend.setupReady
+                                         && model.host.trim().length > 0
+                                         && model.user.trim().length > 0
+                                         && ipCheck.error.length === 0
+                                ToolTip.visible: hovered && (!enabled || resendDue)
+                                ToolTip.text: !enabled
+                                    ? (ipCheck.error.length > 0 ? qsTr("Fix the IP limit first") : qsTr("Fill in host and user first"))
+                                    : model.keySourceIp === "?"
+                                      ? qsTr("Check key found the key on this remote with some other options than this row's IP limit. Send key again to update it.")
+                                      : qsTr("The key on this remote has %1, but this row now says %2. Send key again to update it.")
+                                          .arg(model.keySourceIp.length > 0 ? qsTr("the IP limit %1").arg(model.keySourceIp) : qsTr("no IP limit"))
+                                          .arg(ipCheck.value.length > 0 ? ipCheck.value : qsTr("none"))
+                                onClicked: {
+                                    root.setPending(model)
+                                    sendKeyDialog.open()
+                                }
+                                // Flashes while resendDue (drawn over the style's button).
+                                Rectangle {
+                                    id: sendKeyBlink
+                                    objectName: "sendKeyBlink"
+                                    readonly property bool styleHasRadius: sendKeyButton.background !== null
+                                                                           && sendKeyButton.background.radius !== undefined
+                                    anchors.fill: parent
+                                    anchors.margins: styleHasRadius ? 0 : 1
+                                    z: 1
+                                    radius: styleHasRadius ? sendKeyButton.background.radius : 4
+                                    color: palette.highlight
+                                    visible: sendKeyButton.resendDue && sendKeyButton.enabled
+                                    opacity: 0
+                                    SequentialAnimation on opacity {
+                                        running: sendKeyBlink.visible
+                                        loops: Animation.Infinite
+                                        NumberAnimation { from: 0.0; to: 0.55; duration: 600; easing.type: Easing.InOutQuad }
+                                        NumberAnimation { from: 0.55; to: 0.0; duration: 600; easing.type: Easing.InOutQuad }
+                                    }
+                                }
+                            }
+                            Button {
+                                Layout.preferredWidth: 88
+                                text: qsTr("Check key")
+                                enabled: backend.setupReady
+                                         && model.host.trim().length > 0
+                                         && model.user.trim().length > 0
+                                         && sourceIpField.ipError.length === 0
+                                ToolTip.visible: hovered && !enabled
+                                ToolTip.text: sourceIpField.ipError.length > 0 ? qsTr("Fix the IP limit first")
+                                                                               : qsTr("Fill in host and user first")
+                                onClicked: {
+                                    root.setPending(model)
+                                    checkKeyDialog.open()
+                                }
+                            }
+                            Button {
+                                Layout.preferredWidth: 92
+                                text: qsTr("Remove key")
+                                enabled: backend.setupReady
+                                         && model.host.trim().length > 0
+                                         && model.user.trim().length > 0
+                                ToolTip.visible: hovered && !enabled
+                                ToolTip.text: qsTr("Fill in host and user first")
+                                onClicked: {
+                                    root.setPending(model)
+                                    removeKeyDialog.open()
+                                }
+                            }
+                            // SSH server of the row's address:port, as last read
+                            // (Check key, gate open, gate close). Read-only; a row
+                            // edited to point elsewhere shows nothing until read.
+                            Label {
+                                id: sshServerLabel
+                                objectName: "sshServerLabel"
+                                readonly property bool known: model.sshSummary.length > 0
+                                                              && model.sshFor === root.sshTarget(model)
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 90
+                                horizontalAlignment: Text.AlignRight
+                                elide: Text.ElideLeft
+                                text: known ? model.sshSummary : "—"
+                                opacity: known ? 0.9 : 0.5
+                                HoverHandler { id: sshServerHover }
+                                ToolTip.visible: sshServerHover.hovered
+                                ToolTip.delay: 300
+                                ToolTip.text: known
+                                    ? model.sshDetails
+                                    : qsTr("SSH server unknown. Use the Check key button to read it.")
+                            }
                         }
                     }
                 }
@@ -468,7 +716,9 @@ Item {
             spacing: 8
             Button {
                 text: qsTr("Add host")
-                onClicked: hostModel.append({ selected: false, host: "", hostname: "", user: "", port: 22, remark: "", enabled: true, keyStatus: "unknown" })
+                onClicked: hostModel.append({ selected: false, host: "", hostname: "", user: "", port: 22, remark: "", enabled: true, keyStatus: "unknown",
+                                             useMySourceIp: "", keySourceIp: "",
+                                             sshServer: "", sshFor: "", sshSummary: "", sshDetails: "" })
             }
             Button {
                 objectName: "removeSelectedButton"
@@ -485,7 +735,7 @@ Item {
                 text: qsTr("Move up")
                 enabled: root.canMoveUp
                 onClicked: root.moveSelectedUp()
-                ToolTip.text: qsTr("Move the selected rows up. Save or Apply keeps the new order (in ~/.ssh/config, the first matching Host entry wins).")
+                ToolTip.text: qsTr("Move the selected rows up. Apply keeps the new order (in ~/.ssh/config, the first matching Host entry wins).")
                 ToolTip.visible: hovered
             }
             Button {
@@ -493,7 +743,7 @@ Item {
                 text: qsTr("Move down")
                 enabled: root.canMoveDown
                 onClicked: root.moveSelectedDown()
-                ToolTip.text: qsTr("Move the selected rows down. Save or Apply keeps the new order (in ~/.ssh/config, the first matching Host entry wins).")
+                ToolTip.text: qsTr("Move the selected rows down. Apply keeps the new order (in ~/.ssh/config, the first matching Host entry wins).")
                 ToolTip.visible: hovered
             }
             Button {
@@ -508,7 +758,7 @@ Item {
                 }
                 ToolTip.text: root.unsavedChanges
                     ? qsTr("Save, Apply or Cancel your changes first.")
-                    : qsTr("Save the host list to a JSON file (without key statuses).")
+                    : qsTr("Save the host list to a JSON file (with the SSH server of each remote, without key statuses).")
                 ToolTip.visible: hovered
             }
             Button {
@@ -546,12 +796,38 @@ Item {
                 ToolTip.visible: hovered
             }
             Button {
+                id: applyButton
                 objectName: "applyButton"
                 text: qsTr("Apply")
                 highlighted: true
                 onClicked: applyResult(backend.applyHosts(collectJson()))
-                ToolTip.text: qsTr("Save the changes to disk and apply them to your ~/.ssh/config")
+                ToolTip.text: root.appliedInSync
+                    ? qsTr("Save the changes to disk and apply them to your ~/.ssh/config")
+                    : qsTr("Not applied yet: your ~/.ssh/config does not match this table.")
                 ToolTip.visible: hovered
+                // Blinks while ~/.ssh/config and the table differ. Drawn over
+                // the style's own button (as the Test button's border).
+                Rectangle {
+                    id: applyBlink
+                    objectName: "applyBlink"
+                    readonly property bool styleHasRadius: applyButton.background !== null
+                                                           && applyButton.background.radius !== undefined
+                    anchors.fill: parent
+                    anchors.margins: styleHasRadius ? 0 : 1
+                    z: 1
+                    radius: styleHasRadius ? applyButton.background.radius : 4
+                    color: palette.highlight
+                    border.width: 2
+                    border.color: palette.highlight
+                    visible: !root.appliedInSync
+                    opacity: 0
+                    SequentialAnimation on opacity {
+                        running: applyBlink.visible
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 0.0; to: 0.55; duration: 600; easing.type: Easing.InOutQuad }
+                        NumberAnimation { from: 0.55; to: 0.0; duration: 600; easing.type: Easing.InOutQuad }
+                    }
+                }
             }
         }
 
@@ -662,9 +938,11 @@ Item {
         objectName: "sendKeyDialog"
         title: qsTr("Send public key?")
         confirmText: qsTr("Send")
-        bodyText: qsTr("This adds this machine's Thumbturn public key to ~/.ssh/authorized_keys of remote %1, unless it is already there (it is never added twice). Existing keys in that file are left untouched.\n\nAfterwards, SSH connections to that account work without a password, but only while the gate is armed.\n\nYou will need the SSH password for that account in the terminal that will open next. Continue?")
-            .arg(root.pendingTarget)
-        onAccepted: backend.sendPublicKey(root.pendingHost, root.pendingUser, root.pendingPort, root.pendingHostname)
+        bodyText: (root.pendingSourceIp.length > 0
+            ? qsTr("This puts this machine's Thumbturn public key in ~/.ssh/authorized_keys of remote %1, valid only for connections from %2.").arg(root.pendingTarget).arg(root.pendingSourceIp)
+            : qsTr("This puts this machine's Thumbturn public key in ~/.ssh/authorized_keys of remote %1, with no IP limit.").arg(root.pendingTarget))
+            + " " + qsTr("If it is already there exactly so, nothing changes; a line for this key with other options is replaced (backup: ~/.ssh/authorized_keys.thumbturn-bak). Other keys in that file are left untouched.\n\nAfterwards, SSH connections to that account work without a password, but only while the gate is armed.\n\nYou will need the SSH password for that account in the terminal that will open next. Continue?")
+        onAccepted: backend.sendPublicKey(root.pendingHost, root.pendingUser, root.pendingPort, root.pendingHostname, root.pendingSourceIp)
     }
 
     KeyActionDialog {
@@ -672,9 +950,9 @@ Item {
         objectName: "checkKeyDialog"
         title: qsTr("Check public key?")
         confirmText: qsTr("Check")
-        bodyText: qsTr("This connects to remote %1 over SSH and checks whether this machine's Thumbturn public key (its exact key type and contents) is listed in ~/.ssh/authorized_keys there. Nothing on the remote is changed.\n\nThe result is shown in the terminal that opens, where you may need the SSH password for that account. Continue?")
+        bodyText: qsTr("This connects to remote %1 over SSH and checks whether this machine's Thumbturn public key (its exact key type and contents) is listed in ~/.ssh/authorized_keys there, and whether it carries the row's IP limit (or none, if the row has none). It also reads which SSH server the remote runs (shown in the SSH server column). Nothing on the remote is changed.\n\nThe result is shown in the terminal that opens, where you may need the SSH password for that account. Continue?")
             .arg(root.pendingTarget)
-        onAccepted: backend.checkPublicKey(root.pendingHost, root.pendingUser, root.pendingPort, root.pendingHostname)
+        onAccepted: backend.checkPublicKey(root.pendingHost, root.pendingUser, root.pendingPort, root.pendingHostname, root.pendingSourceIp)
     }
 
     KeyActionDialog {

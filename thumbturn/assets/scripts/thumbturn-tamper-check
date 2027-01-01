@@ -19,6 +19,12 @@ thumbturn-tamper-check verify
     lines are reported. Writes REPORT_FILE (0644, for the app) and closes
     the window.
 
+Right before it reads a remote's files (when the gate opens and when it
+closes), it reads the remote SSH server's identification string (the
+"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" every SSH server sends first)
+and keeps the last one per address:port in SSH_SERVERS_FILE (0644, for the
+app). A server that changed while the gate was open is reported.
+
 The remotes are reached with ssh run as the key account, with the private
 key file (not through the gate, which may be closed), no user ssh config,
 and strict host key checking against the host keys saved at the start.
@@ -36,6 +42,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -51,6 +58,12 @@ FILES = (".ssh/authorized_keys", ".ssh/authorized_keys2")
 WINDOW_NAME = "window.json"
 REPORT_NAME = "tamper-report.json"
 SEVERED_NAME = "severed.json"
+SSH_SERVERS_NAME = "ssh-servers.json"
+SSH_SERVERS_MAX = 256  # entries kept
+# RFC 4253 identification string; the same rule as thumbturn/sshserver.py.
+BANNER_RE = re.compile(r"SSH-[0-9][0-9.]{0,8}-[!-~]+(?: [ -~]*)?")
+BANNER_MAX = 253
+BANNER_TIMEOUT = 5  # seconds
 # Statuses that need no attention. A remote the key could not reach when
 # the gate opened (for example: Thumbturn's key is not on it) could not be
 # reached through the gate either.
@@ -291,6 +304,43 @@ def removal_script(name, stamp):
     )
 
 
+def read_banner(host, port, timeout=BANNER_TIMEOUT):
+    """(identification string, "") of the SSH server at host:port, or
+    (None, error). Kept in step with thumbturn/sshserver.py probe() (this
+    script runs without the thumbturn package). No login: Thumbturn's own
+    identification string is sent and the connection closed before any
+    key exchange."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            try:
+                sock.sendall(b"SSH-2.0-Thumbturn\r\n")
+            except OSError:
+                pass
+            data = b""
+            deadline = time.monotonic() + timeout
+            while True:
+                lines = data.split(b"\n")
+                for raw in lines[:-1]:
+                    line = raw.rstrip(b"\r").decode("ascii", errors="replace")
+                    if line.startswith("SSH-"):
+                        if len(line) > BANNER_MAX or not BANNER_RE.fullmatch(line):
+                            return None, "the server's identification string is malformed"
+                        return line, ""
+                if len(lines) - 1 > 20 or len(data) > 8192:
+                    return None, "no SSH identification string from the server"
+                if time.monotonic() > deadline:
+                    return None, f"no SSH identification string within {timeout} s"
+                chunk = sock.recv(1024)
+                if not chunk:
+                    return None, "the server closed the connection without identifying itself"
+                data += chunk
+    except socket.timeout:
+        return None, f"no answer within {timeout} s"
+    except OSError as exc:
+        return None, exc.strerror or str(exc)
+
+
 class Remote:
     """Runs a command on a target as the key account."""
 
@@ -336,6 +386,10 @@ class Remote:
         except OSError as exc:
             return 255, "", f"cannot run ssh: {exc}"
         return proc.returncode, proc.stdout[:OUTPUT_MAX], proc.stderr[-2000:]
+
+    def banner(self, target):
+        _user, host, port = parse_target(target)
+        return read_banner(host, port)
 
     def fetch(self, target):
         user, host, port = parse_target(target)
@@ -441,21 +495,56 @@ class Context:
         self.window = os.path.join(self.lib_dir, WINDOW_NAME)
         self.report = os.path.join(self.run_dir, REPORT_NAME)
         self.severed = os.path.join(self.run_dir, SEVERED_NAME)
+        self.ssh_servers = os.path.join(self.run_dir, SSH_SERVERS_NAME)
 
     def dirs_ok(self):
         return (private_dir(self.run_dir, 0o755) is not None
                 and private_dir(self.lib_dir, 0o700) is not None)
 
 
+def probe_and_fetch(remote, target):
+    """The SSH server's identification string, then (right after) the files."""
+    banner = remote.banner(target)
+    return banner, remote.fetch(target)
+
+
 def fetch_all(remote, targets):
-    results = {}
+    """{target: (files, error)} and {target: (banner, error)}."""
+    results, banners = {}, {}
     if not targets:
-        return results
+        return results, banners
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = {pool.submit(remote.fetch, t): t for t in targets}
+        futures = {pool.submit(probe_and_fetch, remote, t): t for t in targets}
         for future in concurrent.futures.as_completed(futures):
-            results[futures[future]] = future.result()
-    return results
+            banners[futures[future]], results[futures[future]] = future.result()
+    return results, banners
+
+
+def record_servers(ctx, banners, checked_by):
+    """Log the identification strings read and keep them (the newest per
+    address:port) in SSH_SERVERS_FILE for the app."""
+    now = int(time.time())
+    known = read_json(ctx.ssh_servers)
+    entries = {}
+    if isinstance(known, dict) and isinstance(known.get("servers"), list):
+        for item in known["servers"]:
+            if isinstance(item, dict) and isinstance(item.get("address"), str):
+                entries[f"{item['address']}:{item.get('port')}"] = item
+    for target in sorted(banners):
+        banner, error = banners[target]
+        if banner is None:
+            ctx.audit(f"{target}: SSH server not identified ({error})")
+            continue
+        ctx.audit(f"{target}: SSH server: {banner}")
+        _user, host, port = parse_target(target)
+        entries[f"{host.lower()}:{port}"] = {
+            "address": host.lower(), "port": port, "banner": banner,
+            "checked_at": now, "checked_by": checked_by}
+    servers = sorted(entries.values(), key=lambda e: e.get("checked_at", 0), reverse=True)
+    try:
+        write_json(ctx.ssh_servers, {"updated": now, "servers": servers[:SSH_SERVERS_MAX]}, 0o644)
+    except OSError as exc:
+        ctx.audit(f"could not write {ctx.ssh_servers}: {exc}")
 
 
 def cmd_baseline(ctx, raw_targets, remote_factory=Remote):
@@ -479,12 +568,14 @@ def cmd_baseline(ctx, raw_targets, remote_factory=Remote):
               "thumbturn_key": thumbturn_key(ctx.env.get("PUB_KEY", "")), "baselines": {}}
     hosts = KnownHostsFile(ctx.env, known, ctx.run_dir)
     try:
-        results = fetch_all(remote_factory(ctx.env, hosts.path), targets)
+        results, banners = fetch_all(remote_factory(ctx.env, hosts.path), targets)
     finally:
         hosts.close()
+    record_servers(ctx, banners, "gate-open")
     for target in targets:
         files, error = results.get(target, (None, "not checked"))
-        window["baselines"][target] = {"files": files, "error": error}
+        window["baselines"][target] = {"files": files, "error": error,
+                                       "ssh_banner": banners.get(target, (None, ""))[0]}
         if files is None:
             say(audit, f"{target}: no baseline ({error}); it cannot be checked when the gate closes")
         else:
@@ -520,11 +611,19 @@ def cmd_verify(ctx, remote_factory=Remote):
     try:
         remote = remote_factory(ctx.env, hosts.path)
         targets = [t for t in window.get("targets", []) if parse_target(t)]
-        current = fetch_all(remote, targets)
+        current, banners = fetch_all(remote, targets)
+        record_servers(ctx, banners, "gate-close")
         for target in targets:
-            report["hosts"].append(
-                _verify_one(ctx, remote, target, window["baselines"].get(target, {}),
-                            current.get(target, (None, "not checked")), ours, stamp))
+            baseline = window["baselines"].get(target, {})
+            entry = _verify_one(ctx, remote, target, baseline,
+                                current.get(target, (None, "not checked")), ours, stamp)
+            before, after = baseline.get("ssh_banner"), banners.get(target, (None, ""))[0]
+            entry["ssh_server"] = after
+            if before and after and before != after:
+                entry["ssh_server_before"] = before
+                say(audit, f"{target}: the SSH server changed while the gate was open: "
+                           f"{before} -> {after}")
+            report["hosts"].append(entry)
     finally:
         hosts.close()
     report["alert"] = any(h["status"] not in QUIET for h in report["hosts"])

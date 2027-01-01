@@ -15,16 +15,20 @@ import os
 import re
 import shlex
 import shutil
+import threading
 import time
 import urllib.parse
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Property, QProcess, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Property, QProcess, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor
 
-from . import appearance, audit, desktop, gate, paths, remotes_file, setup_check, sound, sshconfig
+from . import appearance, audit, desktop, gate, paths, remotes_file, setup_check, sound, sshconfig, sshserver
+from .sshserver import SshServerInfo
 from .config import (
+    KEY_SOURCE_OTHER,
+    normalize_source_ip,
     GateState,
     HostEntry,
     ThumbturnConfig,
@@ -260,6 +264,20 @@ def build_remove_key_command(address: str, user: str, port: int, key_blob: str) 
 CHECK_RC_ABSENT = 10
 CHECK_RC_NO_FILE = 11
 CHECK_RC_ERROR = 12  # the remote check itself failed: says nothing
+CHECK_RC_OTHER_OPTIONS = 13  # present, but not (only) with the wanted options
+
+
+def key_options(source_ip: str) -> str:
+    """The authorized_keys options Send key writes in front of the key: with
+    an IP limit, only connections from there are accepted, and forwarding,
+    agent, X11 and ~/.ssh/rc are off (restrict) while a terminal stays
+    possible (pty). Without one, none. ``source_ip`` must be normalized
+    (config.normalize_source_ip): it goes into a remote command."""
+    if not source_ip:
+        return ""
+    if not re.fullmatch(r"[0-9A-Fa-f:.,/]+", source_ip):
+        raise ValueError(f"not a normalized IP list: {source_ip!r}")
+    return f'from="{source_ip}",restrict,pty'
 
 
 def key_status_from_exit(action: str, rc: int) -> str | None:
@@ -268,13 +286,32 @@ def key_status_from_exit(action: str, rc: int) -> str | None:
     if action == "send":
         return KEY_PRESENT if rc == 0 else None
     if action == "check":
-        if rc == 0:
+        if rc in (0, CHECK_RC_OTHER_OPTIONS):
             return KEY_PRESENT
         if rc in (CHECK_RC_ABSENT, CHECK_RC_NO_FILE):
             return KEY_ABSENT
         return None
     if action == "remove":
         return KEY_ABSENT if rc == 0 else None
+    return None
+
+
+def key_source_from_exit(action: str, rc: int, source_ip: str) -> str | None:
+    """The IP limit the key on the remote carries after a key flow run with
+    ``source_ip`` wanted: that value, "" (no key, so none), KEY_SOURCE_OTHER
+    (there, with other options), or None when the outcome doesn't tell."""
+    if action == "send":
+        return source_ip if rc == 0 else None
+    if action == "check":
+        if rc == 0:
+            return source_ip
+        if rc == CHECK_RC_OTHER_OPTIONS:
+            return KEY_SOURCE_OTHER
+        if rc in (CHECK_RC_ABSENT, CHECK_RC_NO_FILE):
+            return ""
+        return None
+    if action == "remove":
+        return "" if rc == 0 else None
     return None
 
 
@@ -343,16 +380,25 @@ def _ssh_prefix(address: str, user: str, port: int) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
-def _remote_count_key(key_type: str, key_blob: str) -> str:
-    """Remote sh snippet: n = number of lines of "$ak" holding the key, i.e.
-    the key type immediately followed by the blob as whole fields (so an
-    options prefix like ``from=...`` or ``restrict`` still counts, while a
-    different key or a mere comment mention doesn't). Exits CHECK_RC_ERROR
-    if awk fails, so a broken check is never read as "absent"."""
+# awk condition: the line (fields of $0) holds the key, i.e. the key type
+# immediately followed by the blob as whole fields (so an options prefix
+# like ``from=...`` or ``restrict`` still counts, while a different key or
+# a mere comment mention doesn't). Sets i to the key type's field.
+_AWK_HOLDS_KEY = "(($i \"\") == t && ($(i+1) \"\") == k)"
+
+
+def _remote_count_key(key_type: str, key_blob: str, options: str = "") -> str:
+    """Remote sh snippet: n = number of lines of "$ak" holding the key, ok =
+    how many of them carry exactly ``options`` in front of it (none: no
+    options). Exits CHECK_RC_ERROR if awk fails, so a broken check is never
+    read as "absent"."""
     return (
-        f'n=$(awk -v t="{key_type}" -v k="{key_blob}" '
-        "'{ for (i = 1; i < NF; i++) if (($i \"\") == t && ($(i+1) \"\") == k) { c++; break } } "
-        f"END {{ print c + 0 }}' \"$ak\") || exit {CHECK_RC_ERROR}; "
+        f"r=$(awk -v t=\"{key_type}\" -v k=\"{key_blob}\" -v e='{options}' "
+        "'{ sub(/\\r$/, \"\"); for (i = 1; i < NF; i++) if " + _AWK_HOLDS_KEY + " { c++; "
+        "o = \"\"; for (j = 1; j < i; j++) o = o (j > 1 ? \" \" : \"\") $j; "
+        "if (o == e) m++; break } } "
+        f"END {{ print c + 0, m + 0 }}' \"$ak\") || exit {CHECK_RC_ERROR}; "
+        'set -- $r; n=$1; ok=$2; '
     )
 
 
@@ -367,28 +413,41 @@ def build_test_ssh_command(alias: str, user: str) -> str:
             'echo "Thumbturn: ssh exited with status $tt_rc"; (exit $tt_rc)')
 
 
+def _options_text(source_ip: str) -> str:
+    """For the remote's messages (inside double quotes: no quotes here)."""
+    return (f"the IP limit {source_ip} (from=...,restrict,pty)" if source_ip
+            else "no options (no IP limit)")
+
+
 def build_check_key_command(address: str, user: str, port: int,
-                            key_type: str, key_blob: str) -> str:
+                            key_type: str, key_blob: str, source_ip: str = "") -> str:
     """Local shell command that SSHes to ``address`` and reports whether this
     machine's exact thumbturn public key (key type + base64 blob) is listed in
     the remote ``authorized_keys``. Read-only: nothing on the remote changes.
 
     The remote exit status is 0 when present, CHECK_RC_ABSENT when absent and
     CHECK_RC_NO_FILE when there is no authorized_keys file (distinctive
-    codes, so ssh/shell failures aren't mistaken for "absent").
+    codes, so ssh/shell failures aren't mistaken for "absent"), and
+    CHECK_RC_OTHER_OPTIONS when the key is there but not (only) with the
+    options Send key would write for ``source_ip``.
     """
+    options = key_options(source_ip)
+    wanted = _options_text(source_ip)
     remote = (
         'ak="$HOME/.ssh/authorized_keys"; '
         'if [ ! -f "$ak" ]; then '
         'echo "Thumbturn: key NOT present (there is no $ak on the remote)"; '
         f'exit {CHECK_RC_NO_FILE}; fi; '
-        + _remote_count_key(key_type, key_blob) +
-        'if [ "$n" -gt 0 ]; then '
-        'echo "Thumbturn: key IS present in $ak ($n matching line(s))"; '
-        'else '
+        + _remote_count_key(key_type, key_blob, options) +
+        'if [ "$n" -eq 0 ]; then '
         'echo "Thumbturn: key NOT present in $ak"; '
-        f"exit {CHECK_RC_ABSENT}; "
-        'fi'
+        f"exit {CHECK_RC_ABSENT}; fi; "
+        'if [ "$ok" -eq "$n" ]; then '
+        f"echo \"Thumbturn: key IS present in $ak ($n matching line(s)), with {wanted}\"; "
+        'exit 0; fi; '
+        f"echo \"Thumbturn: key IS present in $ak ($n line(s)), but not with {wanted}: "
+        "Send key again to update it\"; "
+        f"exit {CHECK_RC_OTHER_OPTIONS}"
     )
     return f"{_ssh_prefix(address, user, port)} {shlex.quote(remote)}"
 
@@ -397,33 +456,49 @@ _KEY_COMMENT_RE = re.compile(r"[A-Za-z0-9@._+-]{1,128}")
 
 
 def build_send_key_command(address: str, user: str, port: int, key_type: str,
-                           key_blob: str, comment: str = "") -> str:
-    """Local shell command that SSHes to ``address`` and adds this machine's
-    public key to the remote ``authorized_keys`` only if that exact key
-    (type + blob, as Check key matches it) isn't there yet: no duplicates.
+                           key_blob: str, comment: str = "", source_ip: str = "") -> str:
+    """Local shell command that SSHes to ``address`` and puts this machine's
+    public key in the remote ``authorized_keys`` as exactly one line, with
+    the options for ``source_ip`` (key_options) in front. Nothing changes
+    when that line is already there; a line holding the key (type + blob,
+    as Check key matches it) with other options, or a duplicate, is
+    replaced, with a backup in authorized_keys.thumbturn-bak.
 
     Creates ~/.ssh (0700) and authorized_keys (0600) when missing, makes sure
     the file ends with a newline before appending, and restores the SELinux
     context when restorecon exists (as ssh-copy-id does). Exit status 0 means
     the key is in the file afterwards (added, or already there).
     """
+    options = key_options(source_ip)
+    wanted = _options_text(source_ip)
     line = f"{key_type} {key_blob}"
     if comment and _KEY_COMMENT_RE.fullmatch(comment):
         line += f" {comment}"
+    if options:
+        line = f"{options} {line}"
     remote = (
         'umask 077; d="$HOME/.ssh"; ak="$d/authorized_keys"; '
         'mkdir -p "$d" || exit 1; '
         'if [ -f "$ak" ]; then '
-        + _remote_count_key(key_type, key_blob) +
-        'else n=0; fi; '
-        'if [ "$n" -gt 0 ]; then '
-        'echo "Thumbturn: key is already in $ak ($n line(s)); not added again."; '
+        + _remote_count_key(key_type, key_blob, options) +
+        'else n=0; ok=0; fi; '
+        'if [ "$n" -eq 1 ] && [ "$ok" -eq 1 ]; then '
+        f"echo \"Thumbturn: key is already in $ak with {wanted}; not changed.\"; "
         'exit 0; fi; '
+        'if [ "$n" -gt 0 ]; then '
+        'cp -p "$ak" "$ak.thumbturn-bak" || exit 1; '
+        f"awk -v t=\"{key_type}\" -v k=\"{key_blob}\" "
+        "'{ line = $0; sub(/\\r$/, \"\"); keep = 1; "
+        "for (i = 1; i < NF; i++) if " + _AWK_HOLDS_KEY + " { keep = 0; break } "
+        "if (keep) print line }' \"$ak\" > \"$ak.tmp.$$\" || exit 1; "
+        'chmod 600 "$ak.tmp.$$" && mv "$ak.tmp.$$" "$ak" || exit 1; '
+        'echo "Thumbturn: replacing the key line(s) already in $ak ($n; backup at $ak.thumbturn-bak)"; '
+        'fi; '
         'if [ -s "$ak" ] && [ -n "$(tail -c 1 "$ak")" ]; then echo >> "$ak" || exit 1; fi; '
         f"echo '{line}' >> \"$ak\" || exit 1; "
         'if command -v restorecon >/dev/null 2>&1; then '
         'restorecon -F "$d" "$ak" >/dev/null 2>&1; fi; '
-        'echo "Thumbturn: key added to $ak"'
+        f"echo \"Thumbturn: key added to $ak with {wanted}\""
     )
     return f"{_ssh_prefix(address, user, port)} {shlex.quote(remote)}"
 
@@ -447,6 +522,13 @@ class Backend(QObject):
     optionsChanged = Signal()
     # user, port, address (HostName or Host, lower-case), "present"/"absent"
     keyStatusUpdated = Signal(str, int, str, str)
+    # user, port, address, the IP limit the key there is known to carry
+    # ("" none, an address list, or "?" other options): after a key flow.
+    keySourceIpUpdated = Signal(str, int, str, str)
+    # A new SSH server reading for address, port: JSON of ssh_row_fields.
+    sshServerUpdated = Signal(str, int, str)
+    # From the probe thread to the GUI thread: address, port, banner, error.
+    _sshProbeDone = Signal(str, int, str, str)
     # The public key's fingerprint changed (key re-created, key account
     # switched...): statuses determined with the old key no longer apply.
     keyFingerprintChanged = Signal()
@@ -489,6 +571,18 @@ class Backend(QObject):
         self._key_fp = self._current_key_fingerprint()
         self._ready_logged: bool | None = None  # last readiness written to the audit log
         self._sound_error_logged = ""  # last "gate sound not played" reason logged
+        # Whether this ssh accepts PasswordAuthentication / KbdInteractive-
+        # Authentication (lines Apply writes only then); asked once.
+        self._ssh_keywords: tuple[bool, bool] | None = None
+        self._ssh_probing: set[tuple[str, int]] = set()
+        self._ssh_file_stamp = None  # (mtime_ns, size) of paths.SSH_SERVERS last read
+        self._sshProbeDone.connect(self._on_ssh_probe_done, Qt.QueuedConnection)
+        # This machine's ssh client: read once, here (ssh -V is instant).
+        self._local_ssh, local_ssh_error = sshserver.local_client()
+        audit.log(f"this machine's SSH client: {self._local_ssh.banner} "
+                  f"({self._local_ssh.path}{', ' + self._local_ssh.crypto if self._local_ssh.crypto else ''})"
+                  if self._local_ssh else f"this machine's SSH client: not identified ({local_ssh_error})")
+        self._local_ssh_error = local_ssh_error
         audit.log(f"key account {self.keyuser}; public key fingerprint "
                   f"{self._key_fp or 'unreadable (no key yet?)'}")
         self.refreshChecks()
@@ -608,6 +702,18 @@ class Backend(QObject):
     # ------------------------------------------------------------------
     # About tab
     # ------------------------------------------------------------------
+
+    def _get_local_ssh_summary(self) -> str:
+        return self._local_ssh.summary() if self._local_ssh else "not found"
+
+    localSshSummary = Property(str, _get_local_ssh_summary, constant=True)
+
+    def _get_local_ssh_details(self) -> str:
+        if self._local_ssh:
+            return self._local_ssh.details()
+        return f"This machine's SSH client could not be identified: {self._local_ssh_error}"
+
+    localSshDetails = Property(str, _get_local_ssh_details, constant=True)
 
     def _get_app_version(self) -> str:
         from . import __version__
@@ -905,7 +1011,10 @@ class Backend(QObject):
         for h in self._config.hosts:
             row = h.to_dict()
             row["key_status"] = h.key_status_for(fingerprint)
+            if row["key_status"] != KEY_PRESENT:
+                row["key_source_ip"] = ""
             del row["key_fingerprint"]  # internal; QML works with the current key
+            row.update(ssh_row_fields(h.ssh_server))
             rows.append(row)
         return json.dumps(rows)
 
@@ -921,6 +1030,23 @@ class Backend(QObject):
                     return status
         return KEY_UNKNOWN
 
+    @Slot(str, int, str, result=str)
+    def keySourceIpFor(self, user: str, port: int, address: str) -> str:
+        """Saved IP limit of the key on user@address:port (with key status
+        "present" for the current key), else ""."""
+        fingerprint = self._current_key_fingerprint()
+        target = ((user or "").strip(), int(port), (address or "").strip().lower())
+        for h in self._config.hosts:
+            if h.key_target() == target and h.key_status_for(fingerprint) == KEY_PRESENT:
+                return h.key_source_ip
+        return ""
+
+    @Slot(str, result="QVariantMap")
+    def sourceIpCheck(self, text: str) -> dict:
+        """{value: normalized IP limit, error: ""} for the Remotes tab."""
+        value, error = normalize_source_ip(text)
+        return {"value": value, "error": error}
+
     def _current_key_fingerprint(self) -> str | None:
         return public_key_fingerprint(str(paths.public_key(self.keyuser)))
 
@@ -934,6 +1060,89 @@ class Backend(QObject):
             else:
                 h.key_status = KEY_UNKNOWN
                 h.key_fingerprint = ""
+            if h.key_status != KEY_PRESENT:
+                h.key_source_ip = ""
+
+    # ------------------------------------------------------------------
+    # SSH server of each remote (read-only information)
+    # ------------------------------------------------------------------
+
+    def _known_ssh_server(self, target: tuple[str, int]) -> SshServerInfo | None:
+        """Newest saved reading of the SSH server at (address, port)."""
+        return sshserver.newest(*(h.ssh_server for h in self._config.hosts
+                                  if h.ssh_server is not None and h.ssh_target() == target))
+
+    def _merge_ssh_servers(self, hosts: list[HostEntry]) -> None:
+        """Every row gets the newest reading of its server, from the table's
+        rows or the saved config (a reading may have arrived meanwhile)."""
+        for h in hosts:
+            target = h.ssh_target()
+            h.ssh_server = sshserver.newest(
+                self._known_ssh_server(target),
+                *(o.ssh_server for o in hosts if o.ssh_server is not None and o.ssh_target() == target))
+
+    def _record_ssh_server(self, info: SshServerInfo) -> None:
+        """Keep a new reading on every saved remote at its address:port (when
+        newer than what they have) and tell the table, whose unsaved rows
+        may point there too."""
+        changed = False
+        for h in self._config.hosts:
+            if h.ssh_target() == info.target() and (
+                    h.ssh_server is None or h.ssh_server.checked_at <= info.checked_at):
+                if h.ssh_server != info:
+                    if h.ssh_server is None or h.ssh_server.banner != info.banner:
+                        audit.log(f"SSH server of {info.address}:{info.port} "
+                                  f"({sshserver.CHECKED_BY.get(info.checked_by, '?')}): {info.banner}"
+                                  + (f" (was: {h.ssh_server.banner})" if h.ssh_server else ""))
+                    h.ssh_server = info
+                    changed = True
+        if changed and not self._persist():
+            self.toast.emit(self._config_error or "cannot save config")
+        self.sshServerUpdated.emit(info.address, int(info.port), json.dumps(ssh_row_fields(info)))
+
+    def _start_ssh_probe(self, address: str, port: int) -> None:
+        """Read the server's identification string in the background (a
+        slow or silent host must not freeze the window)."""
+        key = (address.lower(), int(port))
+        if key in self._ssh_probing:
+            return
+        self._ssh_probing.add(key)
+
+        def work():
+            banner, error = sshserver.probe(*key)
+            self._sshProbeDone.emit(key[0], key[1], banner or "", error)
+
+        threading.Thread(target=work, name="thumbturn-ssh-probe", daemon=True).start()
+
+    def _on_ssh_probe_done(self, address: str, port: int, banner: str, error: str) -> None:
+        self._ssh_probing.discard((address, int(port)))
+        info = SshServerInfo.from_dict({
+            "address": address, "port": int(port), "banner": banner,
+            "checked_at": int(time.time()), "checked_by": sshserver.CHECKED_BY_CHECK_KEY})
+        if info is None:
+            why = error or "no usable identification string"
+            audit.log(f"could not read the SSH server of {address}:{port}: {why}")
+            self.toast.emit(f"Could not read the SSH server version of {address}:{port}: {why}")
+            return
+        self._record_ssh_server(info)
+
+    def _refresh_ssh_servers(self) -> None:
+        """Pick up what thumbturn-tamper-check read when the gate opened or
+        closed (only when the file changed)."""
+        try:
+            st = os.stat(paths.SSH_SERVERS)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp == self._ssh_file_stamp:
+            return
+        self._ssh_file_stamp = stamp
+        if stamp is None:
+            return
+        for info in sshserver.read_gate_readings(paths.SSH_SERVERS):
+            known = self._known_ssh_server(info.target())
+            if known is None or known.checked_at < info.checked_at:
+                self._record_ssh_server(info)
 
     @Slot(str, "QColor", result=str)
     def tintedSvg(self, name: str, color: "QColor") -> str:
@@ -947,6 +1156,7 @@ class Backend(QObject):
             audit.log(f"refused to save remotes: {error}")
             return {"ok": False, "message": error}
         self._stamp_key_fingerprints(hosts)
+        self._merge_ssh_servers(hosts)
         self._config.hosts = hosts
         if not self._persist():
             return {"ok": False, "message": self._config_error or "cannot save config"}
@@ -962,6 +1172,7 @@ class Backend(QObject):
             audit.log(f"refused to apply remotes: {error}")
             return {"ok": False, "message": error}
         self._stamp_key_fingerprints(hosts)
+        self._merge_ssh_servers(hosts)
         self._config.hosts = hosts
         if not self._persist():
             return {"ok": False, "message": self._config_error or "cannot save config"}
@@ -983,6 +1194,22 @@ class Backend(QObject):
         # Success is transient news: show it as a toast, not on the page.
         self.toast.emit(message)
         return {"ok": True, "saved": True, "message": message, "toasted": True}
+
+    def _ssh_keyword_support(self) -> tuple[bool, bool]:
+        if self._ssh_keywords is None:
+            self._ssh_keywords = (sshconfig.probe_ssh_keyword("PasswordAuthentication"),
+                                  sshconfig.probe_ssh_keyword("KbdInteractiveAuthentication"))
+        return self._ssh_keywords
+
+    @Slot(str, result=bool)
+    def hostsInSyncWithSshConfig(self, hosts_json: str) -> bool:
+        """Whether ~/.ssh/config already holds what Apply would write for the
+        table's rows (saved or not): false means Apply is still due."""
+        hosts, error = self._parse_hosts(hosts_json)
+        if error:
+            return False  # Apply would refuse these rows: not applied
+        password_auth, kbd = self._ssh_keyword_support()
+        return sshconfig.in_sync(hosts, self.keyuser, password_auth=password_auth, kbd_interactive=kbd)
 
     # ------------------------------------------------------------------
     # Export / import of the Remotes list
@@ -1032,10 +1259,14 @@ class Backend(QObject):
             return {"ok": False, "message": f"Import failed: {exc}"}
         rows = []
         for h in hosts:
+            # A newer reading of the same server in the saved config wins.
+            h.ssh_server = sshserver.newest(h.ssh_server, self._known_ssh_server(h.ssh_target()))
             row = h.to_dict()
             del row["key_fingerprint"]
             address = h.hostname or h.host
             row["key_status"] = self.keyStatusFor(h.user, h.port, address)
+            row["key_source_ip"] = self.keySourceIpFor(h.user, h.port, address)
+            row.update(ssh_row_fields(h.ssh_server))
             rows.append(row)
         audit.log(f"imported {len(hosts)} remote(s) from {path} into the table (not saved yet): "
                   f"{_hosts_summary(hosts)}")
@@ -1065,6 +1296,8 @@ class Backend(QObject):
             status = item.get("key_status") if isinstance(item, dict) else None
             if status in KEY_STATUSES:
                 entry.key_status = status
+                if status == KEY_PRESENT:
+                    entry.key_source_ip = HostEntry._clean_key_source(item.get("key_source_ip"))
             hosts.append(entry)
         if errors:
             return None, "; ".join(errors)
@@ -1128,6 +1361,7 @@ class Backend(QObject):
             self._persist()
         self.gateChanged.emit()
         self._refresh_tamper_report()
+        self._refresh_ssh_servers()
 
     @Slot()
     def showTamperDetails(self) -> None:
@@ -1456,24 +1690,38 @@ class Backend(QObject):
                 f"not finish successfully (exit code {rc})."
             )
             return
+        wanted = track.get("source_ip", "")
+        source = key_source_from_exit(track["action"], rc, wanted)
+        if source is None or status != KEY_PRESENT:
+            source = ""
         changed = False
         for entry in self._config.hosts:
             if entry.key_target() == (user, port, address) and (
                 entry.key_status != status or entry.key_fingerprint != fingerprint
+                or entry.key_source_ip != source
             ):
                 entry.key_status = status
                 entry.key_fingerprint = fingerprint
+                entry.key_source_ip = source
                 changed = True
         if changed and not self._persist():
             self.toast.emit(self._config_error or "cannot save config")
+        limit = ("other options than expected" if source == KEY_SOURCE_OTHER
+                 else f"IP limit {source}" if source else "no IP limit")
         if changed:
-            audit.log(f"key status for {target}:{port} saved as {status}")
+            audit.log(f"key status for {target}:{port} saved as {status}"
+                      + (f" ({limit})" if status == KEY_PRESENT else ""))
         self.keyStatusUpdated.emit(user, port, address, status)
-        self.toast.emit(
-            f"Thumbturn key is present on {target}."
-            if status == KEY_PRESENT
-            else f"Thumbturn key is not present on {target}."
-        )
+        self.keySourceIpUpdated.emit(user, port, address, source)
+        if status != KEY_PRESENT:
+            self.toast.emit(f"Thumbturn key is not present on {target}.")
+        elif source == KEY_SOURCE_OTHER:
+            self.toast.emit(
+                f"Thumbturn key is present on {target}, but not with "
+                + (f"the IP limit {wanted}" if wanted else "no IP limit")
+                + ": Send key again to update it.")
+        else:
+            self.toast.emit(f"Thumbturn key is present on {target} ({limit}).")
 
     @Slot(str, str, bool)
     def testConnection(self, alias: str, user: str, enabled: bool) -> None:
@@ -1508,16 +1756,21 @@ class Backend(QObject):
             component="thumbturn-ssh-test",
         )
 
-    @Slot(str, str, int, str)
-    def sendPublicKey(self, host: str, user: str, port: int, address: str) -> None:
+    @Slot(str, str, int, str, str)
+    def sendPublicKey(self, host: str, user: str, port: int, address: str,
+                      source_ip: str = "") -> None:
         target, user, port, error = self._validate_key_action(
             host, user, port, address, "Send key"
         )
+        source_ip, ip_error = normalize_source_ip(source_ip)
+        if ip_error and not error:
+            error = f"Send key: IP limit: {ip_error}"
         if error:
             audit.log(f"refused: {error}")
             self.toast.emit(error)
             return
-        audit.log(f"send key requested for {user}@{target}:{port}")
+        limit = f"IP limit {source_ip}" if source_ip else "no IP limit"
+        audit.log(f"send key requested for {user}@{target}:{port} ({limit})")
         key = str(paths.public_key(self.keyuser))
         fields = read_public_key_fields(key)
         if fields is None:
@@ -1528,7 +1781,8 @@ class Backend(QObject):
             )
             return
         command = build_send_key_command(
-            target, user, port, *fields, comment=read_public_key_comment(key)
+            target, user, port, *fields, comment=read_public_key_comment(key),
+            source_ip=source_ip,
         )
         if shutil.which("ssh") is None:
             self._send_key_fallback(command)
@@ -1537,25 +1791,32 @@ class Backend(QObject):
             command,
             f"Opened a terminal to send your public key to {user}@{target}…",
             track={"action": "send", "user": user, "port": port, "address": target,
-                   "fingerprint": key_fingerprint(fields[1])},
+                   "fingerprint": key_fingerprint(fields[1]), "source_ip": source_ip},
             action="send",
-            what=f"send the public key ({key_fingerprint(fields[1])}) to {user}@{target}:{port}",
+            what=f"send the public key ({key_fingerprint(fields[1])}) to {user}@{target}:{port} ({limit})",
         )
 
     # ------------------------------------------------------------------
     # Check whether the public key is on a remote host (read-only)
     # ------------------------------------------------------------------
 
-    @Slot(str, str, int, str)
-    def checkPublicKey(self, host: str, user: str, port: int, address: str) -> None:
+    @Slot(str, str, int, str, str)
+    def checkPublicKey(self, host: str, user: str, port: int, address: str,
+                       source_ip: str = "") -> None:
         target, user, port, error = self._validate_key_action(
             host, user, port, address, "Check key"
         )
+        source_ip, ip_error = normalize_source_ip(source_ip)
+        if ip_error and not error:
+            error = f"Check key: IP limit: {ip_error}"
         if error:
             audit.log(f"refused: {error}")
             self.toast.emit(error)
             return
         audit.log(f"check key requested for {user}@{target}:{port}")
+        # The SSH server's identification string, read alongside (no login).
+        if "*" not in target and "?" not in target:
+            self._start_ssh_probe(target, port)
         key = str(paths.public_key(self.keyuser))
         fields = read_public_key_fields(key)
         if fields is None:
@@ -1567,7 +1828,7 @@ class Backend(QObject):
                 "create it first (Setup tab)."
             )
             return
-        command = build_check_key_command(target, user, port, *fields)
+        command = build_check_key_command(target, user, port, *fields, source_ip=source_ip)
         if shutil.which("ssh") is None:
             self._send_key_fallback(command)
             return
@@ -1575,7 +1836,7 @@ class Backend(QObject):
             command,
             f"Opened a terminal to check for your public key on {user}@{target}…",
             track={"action": "check", "user": user, "port": port, "address": target,
-                   "fingerprint": key_fingerprint(fields[1])},
+                   "fingerprint": key_fingerprint(fields[1]), "source_ip": source_ip},
             action="check",
             what=f"check for the public key ({key_fingerprint(fields[1])}) on {user}@{target}:{port}",
         )
@@ -1618,6 +1879,14 @@ class Backend(QObject):
                   + (" (matching by basename)" if basename_fallback
                      else f" ({key_fingerprint(token)})")),
         )
+
+
+def ssh_row_fields(info: SshServerInfo | None) -> dict:
+    """What the Remotes table shows of a remote's SSH server."""
+    if info is None:
+        return {"ssh_server": None, "ssh_summary": "", "ssh_details": ""}
+    return {"ssh_server": info.to_dict(), "ssh_summary": info.summary(),
+            "ssh_details": info.details()}
 
 
 def _hosts_summary(hosts: list[HostEntry]) -> str:

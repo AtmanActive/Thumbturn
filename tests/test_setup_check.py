@@ -72,6 +72,7 @@ class CheckScriptsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.assets = root / "assets"
+        self.helper = root / "helper"  # absent unless a test makes it
         self.sbin = root / "sbin"
         self.actions = root / "actions"
         self.rules = root / "rules.d"
@@ -102,6 +103,7 @@ class CheckScriptsTest(unittest.TestCase):
             polkit_rules_dir=self.rules,
             assets_dir=self.assets,
             desktop_user="somebody",
+            helper_dir=self.helper,
         )
         kwargs.update(overrides)
         return setup_check.check_scripts(**kwargs)
@@ -129,6 +131,38 @@ class CheckScriptsTest(unittest.TestCase):
         result = self._run()
         self.assertFalse(result.ok)
         self.assertIn("thumbturn-arm", result.detail)
+
+    def _make_helper(self, **different):
+        """The Setup helper's copy: the app's scripts, some with other content."""
+        (self.helper / "assets" / "scripts").mkdir(parents=True)
+        for name in setup_check.HELPER_SCRIPTS:
+            text = different.get(name, (self.assets / "scripts" / name).read_text(encoding="utf-8"))
+            (self.helper / "assets" / "scripts" / name).write_text(text, encoding="utf-8")
+
+    def test_out_of_date_helper_is_named_as_the_cause(self):
+        # The app was updated, the helper (bootstrap.sh's copy) was not:
+        # Install scripts puts the old script back, so say what fixes it.
+        old = "#!/bin/bash\n# old tamper check\n"
+        self._install_all()
+        (self.sbin / "thumbturn-tamper-check").write_text(old, encoding="utf-8")
+        self._make_helper(**{"thumbturn-tamper-check": old})
+        result = self._run()
+        self.assertFalse(result.ok)
+        self.assertTrue(result.detail.startswith(
+            f"thumbturn-tamper-check: the Setup helper's own copy in {self.helper} is older"), result.detail)
+        self.assertIn("sudo ./bootstrap.sh", result.detail)
+        self.assertIn("(stale)", result.detail)
+
+    def test_current_helper_is_not_blamed(self):
+        self._install_all()
+        (self.sbin / "thumbturn-arm").write_text("#!/bin/bash\n# tampered\n", encoding="utf-8")
+        self._make_helper()
+        result = self._run()
+        self.assertFalse(result.ok)
+        self.assertNotIn("bootstrap", result.detail)
+        # And an up-to-date install passes whatever the helper holds.
+        self._install_all()
+        self.assertTrue(self._run().ok)
 
     def test_missing_env_file_fails(self):
         self._install_all()
@@ -210,6 +244,7 @@ class CheckSystemdTest(unittest.TestCase):
             (self.sd / name).write_text(text, encoding="utf-8")
 
     def _check(self, runner=None, **kwargs):
+        kwargs.setdefault("helper_dir", self.sd / "no-helper")
         return setup_check.check_systemd(
             "ssh-for-ai", systemd_dir=self.sd, runner=runner or self._systemctl_runner(),
             desktop_user="somebody", log_file="/var/log/thumbturn.log", **kwargs)
@@ -292,9 +327,28 @@ class CheckSystemdTest(unittest.TestCase):
         self._write_units()
         result = setup_check.check_systemd(
             "ssh-for-ai", systemd_dir=self.sd, runner=self._systemctl_runner(),
-            desktop_user="someone-else", log_file="/var/log/thumbturn.log")
+            desktop_user="someone-else", log_file="/var/log/thumbturn.log",
+            helper_dir=self.sd / "no-helper")
         self.assertFalse(result.ok)
         self.assertIn("thumbturn-log.socket differs", result.detail)
+
+    def test_out_of_date_helper_unit_template_is_named(self):
+        from thumbturn import paths
+        self._write_units()
+        unit = self.sd / "thumbturn-agent.service"
+        unit.write_text(unit.read_text(encoding="utf-8") + "# old\n", encoding="utf-8")
+        helper = self.sd / "helper"
+        (helper / "assets" / "systemd").mkdir(parents=True)
+        for name in ("thumbturn-agent.service", "thumbturn-gate.service",
+                     "thumbturn-log.socket", "thumbturn-log@.service"):
+            text = (paths.ASSETS_DIR / "systemd" / name).read_text(encoding="utf-8")
+            (helper / "assets" / "systemd" / name).write_text(
+                text + ("# old\n" if name == "thumbturn-agent.service" else ""), encoding="utf-8")
+        result = self._check(helper_dir=helper)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.detail.startswith("thumbturn-agent.service: the Setup helper's own copy"),
+                        result.detail)
+        self.assertIn("then click Install systemd units", result.detail)
 
     def test_agent_disabled_fails(self):
         self._write_units()

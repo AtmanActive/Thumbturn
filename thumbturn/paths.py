@@ -78,10 +78,17 @@ POLKIT_ACTIONS_DIR = os.environ.get(
 POLKIT_RULES_DIR = os.environ.get("THUMBTURN_POLKIT_RULES_DIR", "/etc/polkit-1/rules.d")
 THUMBTURN_RUN = "/run/thumbturn"
 THUMBTURN_LIB = "/var/lib/thumbturn"
+# The Setup helper's own root-owned copy of admin.py and the assets, put
+# there by bootstrap.sh. Setup installs scripts and units from this copy,
+# never from the app's folder (which the desktop user can write to).
+HELPER_LIB = "/usr/local/lib/thumbturn"
 LOCK_FILE = f"{THUMBTURN_RUN}/thumbturn.lock"
 LOG_SOCK = f"{THUMBTURN_RUN}/log.sock"
 # Written by thumbturn-tamper-check when the gate closes (root, 0644).
 TAMPER_REPORT = os.environ.get("THUMBTURN_TAMPER_REPORT", f"{THUMBTURN_RUN}/tamper-report.json")
+# SSH server identification strings thumbturn-tamper-check read when the
+# gate opened and closed (root, 0644).
+SSH_SERVERS = os.environ.get("THUMBTURN_SSH_SERVERS", f"{THUMBTURN_RUN}/ssh-servers.json")
 
 AGENT_UNIT = "thumbturn-agent"
 GATE_UNIT = "thumbturn-gate"

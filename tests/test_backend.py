@@ -81,19 +81,34 @@ class SendPublicKeyHelpersTest(unittest.TestCase):
             self.assertEqual(self.run_send(home)[0], 0)
             rc, out = self.run_send(home)
             self.assertEqual(rc, 0)
-            self.assertIn("not added again", out)
+            self.assertIn("not changed", out)
             ak = os.path.join(home, ".ssh", "authorized_keys")
             self.assertEqual(open(ak).read().count(self.BLOB), 1)
 
-    def test_existing_key_with_options_or_other_comment_counts(self):
+    def test_existing_key_with_other_comment_is_left_alone(self):
         import os, tempfile
         with tempfile.TemporaryDirectory() as home:
             os.makedirs(os.path.join(home, ".ssh"))
             ak = os.path.join(home, ".ssh", "authorized_keys")
-            existing = f'restrict {self.KEY_TYPE} {self.BLOB} older-comment\n'
+            existing = f'{self.KEY_TYPE} {self.BLOB} older-comment\n'
             open(ak, "w").write(existing)
             rc, out = self.run_send(home)
             self.assertEqual((rc, open(ak).read()), (0, existing))
+            self.assertIn("not changed", out)
+
+    def test_existing_key_with_other_options_is_replaced(self):
+        # Send key writes the key as wanted (here: no IP limit): a line with
+        # other options is replaced, other keys stay, a backup is kept.
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".ssh"))
+            ak = os.path.join(home, ".ssh", "authorized_keys")
+            other = "ssh-rsa AAAAother other@x\n"
+            existing = other + f'restrict {self.KEY_TYPE} {self.BLOB} older-comment\n'
+            open(ak, "w").write(existing)
+            rc, out = self.run_send(home)
+            self.assertEqual((rc, open(ak).read()), (0, other + self.LINE + "\n"))
+            self.assertEqual(open(ak + ".thumbturn-bak").read(), existing)
 
     def test_appends_after_last_line_without_newline(self):
         import os, tempfile
@@ -279,10 +294,15 @@ class CheckPublicKeyTest(unittest.TestCase):
         self.assertIn("key IS present", out)
         self.assertIn("(1 matching line(s))", out)
 
-    def test_present_with_options_prefix(self):
+    def test_present_with_other_options(self):
+        # Still present, but not as Send key would write it (no IP limit
+        # wanted here): a distinct code, so Send key can flash.
         rc, out = self.run_remote(f'from="10.0.0.0/8",restrict {self.KEY_TYPE} {self.BLOB} c\n')
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, backend.CHECK_RC_OTHER_OPTIONS)
         self.assertIn("key IS present", out)
+        self.assertIn("but not with no options", out)
+        self.assertEqual(backend.key_status_from_exit("check", rc), backend.KEY_PRESENT)
+        self.assertEqual(backend.key_source_from_exit("check", rc, ""), "?")
 
     def test_absent_other_key_or_partial_match(self):
         rc, out = self.run_remote(
@@ -375,10 +395,12 @@ class KeyStatusTrackingTest(unittest.TestCase):
         conf.hosts = hosts
         fake = SimpleNamespace(
             _config=conf, _config_error="", _persist=mock.Mock(return_value=True),
-            keyStatusUpdated=mock.Mock(), toast=mock.Mock(),
+            keyStatusUpdated=mock.Mock(), keySourceIpUpdated=mock.Mock(), toast=mock.Mock(),
             _key_pending={}, _key_timer=mock.Mock(),
             _current_key_fingerprint=lambda: current_fp,
         )
+        fake._known_ssh_server = lambda t: backend.Backend._known_ssh_server(fake, t)
+        fake._merge_ssh_servers = lambda h: backend.Backend._merge_ssh_servers(fake, h)
         return fake
 
     def test_result_updates_all_matching_saved_hosts(self):
@@ -624,7 +646,8 @@ class ApplyHostsToastTest(unittest.TestCase):
         from unittest import mock
         fake = SimpleNamespace(
             toast=mock.Mock(), _parse_hosts=mock.Mock(return_value=([], None)),
-            _stamp_key_fingerprints=mock.Mock(), _config=SimpleNamespace(hosts=None),
+            _stamp_key_fingerprints=mock.Mock(), _merge_ssh_servers=mock.Mock(),
+            _config=SimpleNamespace(hosts=None),
             _persist=mock.Mock(return_value=True), keyuser="ssh-for-ai")
         with mock.patch.object(backend.sshconfig, "apply_config", return_value=result), \
                 mock.patch.object(backend.audit, "log"):
@@ -650,3 +673,32 @@ class ApplyHostsToastTest(unittest.TestCase):
         fake.toast.emit.assert_not_called()
         self.assertEqual(out, {"ok": False, "saved": True,
                                "message": "ssh -G rejected the config"})
+
+
+class HostsInSyncSlotTest(unittest.TestCase):
+    """backend.hostsInSyncWithSshConfig: what makes the Remotes tab's Apply blink."""
+
+    def test_uses_parsed_rows_and_cached_keyword_probe(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from thumbturn import backend, sshconfig
+        from thumbturn.config import HostEntry
+
+        hosts = [HostEntry(host="box1", user="alice", port=22, enabled=True)]
+        fake = SimpleNamespace(_parse_hosts=lambda js: (hosts, ""), keyuser="ssh-for-ai", _ssh_keywords=None)
+        fake._ssh_keyword_support = lambda: backend.Backend._ssh_keyword_support(fake)
+        with mock.patch.object(sshconfig, "probe_ssh_keyword", return_value=False) as probe, \
+                mock.patch.object(sshconfig, "in_sync", return_value=True) as in_sync:
+            self.assertTrue(backend.Backend.hostsInSyncWithSshConfig(fake, "[]"))
+            self.assertTrue(backend.Backend.hostsInSyncWithSshConfig(fake, "[]"))
+        self.assertEqual(probe.call_count, 2)  # two keywords, once per app run
+        in_sync.assert_called_with(hosts, "ssh-for-ai", password_auth=False, kbd_interactive=False)
+
+    def test_rows_apply_would_refuse_are_not_applied(self):
+        from types import SimpleNamespace
+
+        from thumbturn import backend
+
+        fake = SimpleNamespace(_parse_hosts=lambda js: ([], "row 1: port out of range"))
+        self.assertFalse(backend.Backend.hostsInSyncWithSshConfig(fake, "[]"))

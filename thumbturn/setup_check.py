@@ -41,6 +41,26 @@ def _sha256(path: Path) -> str | None:
         return None
 
 
+def _helper_copy_differs(helper_dir: Path, rel: str, source: Path) -> bool:
+    """True when the Setup helper's own copy of an asset (assets/<rel> in
+    helper_dir) is not the app's copy: the helper would install the old
+    file again. False when there is no helper to ask."""
+    try:
+        if not helper_dir.is_dir():
+            return False
+    except OSError:
+        return False
+    src_hash = _sha256(source)
+    return src_hash is not None and _sha256(helper_dir / "assets" / rel) != src_hash
+
+
+def _helper_stale_problem(helper_dir: Path, names: list[str], button: str) -> str:
+    return (f"{', '.join(names)}: the Setup helper's own copy in {helper_dir} is older than "
+            f"this app, so {button} would install the old version again. Run "
+            "'sudo ./bootstrap.sh' from this app's folder (or upgrade the thumbturn package), "
+            f"then click {button}")
+
+
 def check_account(key_user: str) -> CheckResult:
     title = f"Linux account '{key_user}' exists"
     try:
@@ -143,6 +163,7 @@ def check_scripts(
     assets_dir: Path | None = None,
     key_user: str | None = None,
     desktop_user: str | None = None,
+    helper_dir: str | os.PathLike | None = None,
 ) -> CheckResult:
     title = "Helper scripts, env file and polkit rules installed"
     sbin = Path(sbin_dir) if sbin_dir else Path(paths.SBIN)
@@ -150,8 +171,10 @@ def check_scripts(
     actions_dir = Path(polkit_actions_dir) if polkit_actions_dir else Path(paths.POLKIT_ACTIONS_DIR)
     rules_dir = Path(polkit_rules_dir) if polkit_rules_dir else Path(paths.POLKIT_RULES_DIR)
     assets = Path(assets_dir) if assets_dir else paths.ASSETS_DIR
+    helper = Path(helper_dir) if helper_dir else Path(paths.HELPER_LIB)
     problems: list[str] = []
     notes: list[str] = []
+    helper_stale: list[str] = []
 
     for script in HELPER_SCRIPTS:
         installed = sbin / script
@@ -172,6 +195,11 @@ def check_scripts(
             problems.append(f"{installed}: cannot hash (missing source?)")
         elif src_hash != dst_hash:
             problems.append(f"{installed} differs from the bundled copy (stale)")
+            if _helper_copy_differs(helper, f"scripts/{script}", source):
+                helper_stale.append(script)
+    if helper_stale:
+        # First: it is the one thing the Install scripts button cannot fix.
+        problems.insert(0, _helper_stale_problem(helper, helper_stale, "Install scripts"))
 
     try:
         env_ok = env_path.is_file()
@@ -262,10 +290,14 @@ def check_systemd(
     assets_dir: Path | None = None,
     desktop_user: str | None = None,
     log_file: str | None = None,
+    helper_dir: str | os.PathLike | None = None,
 ) -> CheckResult:
     title = "systemd units installed and agent enabled"
     sd = Path(systemd_dir) if systemd_dir else Path(paths.SYSTEMD_DIR)
+    helper = Path(helper_dir) if helper_dir else Path(paths.HELPER_LIB)
+    assets = Path(assets_dir) if assets_dir else paths.ASSETS_DIR
     problems: list[str] = []
+    helper_stale: list[str] = []
 
     for unit in ("thumbturn-agent.service", "thumbturn-gate.service", *LOG_UNITS):
         installed = sd / unit
@@ -276,6 +308,10 @@ def check_systemd(
         expected = render_unit(unit, key_user, assets_dir, desktop_user, log_file)
         if content != expected:
             problems.append(f"{installed} differs from the bundled template")
+            if _helper_copy_differs(helper, f"systemd/{unit}", assets / "systemd" / unit):
+                helper_stale.append(unit)
+    if helper_stale:
+        problems.insert(0, _helper_stale_problem(helper, helper_stale, "Install systemd units"))
 
     def _systemctl(*args: str) -> str:
         try:
@@ -419,6 +455,7 @@ def run_all_checks(key_user: str, **kwargs) -> list[CheckResult]:
             assets_dir=kwargs.get("assets_dir"),
             key_user=key_user,
             desktop_user=kwargs.get("desktop_user"),
+            helper_dir=kwargs.get("helper_dir"),
         ),
         check_systemd(
             key_user,
@@ -426,6 +463,7 @@ def run_all_checks(key_user: str, **kwargs) -> list[CheckResult]:
             runner=kwargs.get("runner", subprocess.run),
             assets_dir=kwargs.get("assets_dir"),
             desktop_user=kwargs.get("desktop_user"),
+            helper_dir=kwargs.get("helper_dir"),
         ),
         check_private_key(
             key_user,

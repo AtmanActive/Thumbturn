@@ -7,4 +7,4 @@ desktop account.
 """
 
 # The one place the version is defined (pyproject.toml reads it from here).
-__version__ = "1.0.1"
+__version__ = "1.1.0"

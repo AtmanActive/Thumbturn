@@ -1,8 +1,11 @@
 """Export / import of the Remotes list as a standalone JSON file.
 
-The file carries only what describes a remote (alias, address, user, port,
-on/off, remark). Key statuses are left out: they belong to this machine's
-key, and on import they are looked up again in the saved config.
+The file carries what describes a remote (alias, address, user, port,
+on/off, remark, the key's IP limit) and the SSH server last read from it
+(read-only information; a reading for another address or port than the
+row's is dropped). Key statuses, and the IP limit the key on the remote is
+known to carry, are left out: they belong to this machine's key, and on
+import they are looked up again in the saved config.
 """
 
 from __future__ import annotations
@@ -19,7 +22,8 @@ DEFAULT_EXPORT_NAME = "thumbturn.remotes.export.json"
 EXPORT_FORMAT = "thumbturn-remotes"
 EXPORT_VERSION = 1
 IMPORT_MAX_BYTES = 1024 * 1024
-EXPORT_FIELDS = ("host", "hostname", "user", "port", "enabled", "remark")
+EXPORT_FIELDS = ("host", "hostname", "user", "port", "enabled", "remark", "ssh_server",
+                 "use_my_source_ip")
 
 
 class RemotesFileError(Exception):

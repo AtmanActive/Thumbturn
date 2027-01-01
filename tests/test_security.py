@@ -258,6 +258,12 @@ class LocalRemote:
     def __init__(self, env, known_hosts_file):
         self.known_hosts = Path(known_hosts_file).read_text(encoding="utf-8")
 
+    banners: dict = {}
+
+    def banner(self, target):
+        LocalRemote.calls.append(("banner", target))
+        return LocalRemote.banners.get(target, (None, "Connection refused"))
+
     def run(self, user, host, port, command, stdin=""):
         LocalRemote.calls.append((user, host, port))
         home = LocalRemote.homes.get(host)
@@ -287,6 +293,7 @@ class TamperWindowTest(unittest.TestCase):
         self.log = t / "log"
         LocalRemote.homes = {}
         LocalRemote.calls = []
+        LocalRemote.banners = {}
         self.hosts = {}
         for host in ("a.example", "b.example"):
             home = t / host
@@ -322,7 +329,43 @@ class TamperWindowTest(unittest.TestCase):
         self.assertEqual(oct(os.stat(self.ctx.report).st_mode & 0o777), "0o644")
         self.assertIn("skipped an invalid target", self.log.read_text(encoding="utf-8"))
         # No leftovers of the private known_hosts copies.
-        self.assertEqual(sorted(os.listdir(self.env["THUMBTURN_RUN"])), ["tamper-report.json"])
+        self.assertEqual(sorted(os.listdir(self.env["THUMBTURN_RUN"])), ["ssh-servers.json", "tamper-report.json"])
+
+    def test_ssh_servers_are_read_before_the_files_and_kept(self):
+        a, b = "me@a.example:22", "me@b.example:22"
+        LocalRemote.banners = {a: ("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", ""),
+                               b: (None, "Connection refused")}
+        self.baseline(a, b)
+        # Per remote: the banner first, then the files (ssh as the key account).
+        for target in (a, b):
+            host = target.split("@")[1].split(":")[0]
+            i = LocalRemote.calls.index(("banner", target))
+            self.assertLess(i, LocalRemote.calls.index(("me", host, 22)))
+        saved = json.loads(Path(self.ctx.ssh_servers).read_text(encoding="utf-8"))
+        self.assertEqual(oct(os.stat(self.ctx.ssh_servers).st_mode & 0o777), "0o644")
+        self.assertEqual([(e["address"], e["port"], e["banner"], e["checked_by"]) for e in saved["servers"]],
+                         [("a.example", 22, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", "gate-open")])
+        log = self.log.read_text(encoding="utf-8")
+        self.assertIn("me@a.example:22: SSH server: SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", log)
+        self.assertIn("me@b.example:22: SSH server not identified (Connection refused)", log)
+        # Upgraded while the gate was open: kept, logged and in the report.
+        LocalRemote.banners[a] = ("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.6", "")
+        LocalRemote.banners[b] = ("SSH-2.0-dropbear_2022.83", "")
+        report = self.verify()
+        by_target = {h["target"]: h for h in report["hosts"]}
+        self.assertEqual(by_target[a]["ssh_server_before"], "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5")
+        self.assertEqual(by_target[a]["ssh_server"], "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.6")
+        self.assertNotIn("ssh_server_before", by_target[b])  # nothing to compare with
+        self.assertFalse(report["alert"])  # informative only
+        self.assertIn("the SSH server changed while the gate was open", self.log.read_text(encoding="utf-8"))
+        details = gate.read_tamper_report(self.ctx.report).details()
+        self.assertIn("SSH server changed while the gate was open: "
+                      "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5 → SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.6",
+                      details)
+        saved = json.loads(Path(self.ctx.ssh_servers).read_text(encoding="utf-8"))
+        self.assertEqual(sorted((e["address"], e["banner"], e["checked_by"]) for e in saved["servers"]),
+                         [("a.example", "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.6", "gate-close"),
+                          ("b.example", "SSH-2.0-dropbear_2022.83", "gate-close")])
 
     def test_planted_key_is_removed_and_reported(self):
         self.baseline("me@a.example:22", "me@b.example:22")
