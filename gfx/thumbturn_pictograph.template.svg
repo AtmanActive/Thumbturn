@@ -1,0 +1,232 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 316" width="800" height="316" role="img" aria-labelledby="title desc">
+  <title id="title">Thumbturn: an on-demand gate for AI agents' SSH access</title>
+  <desc id="desc">An AI agent tries to reach the remote machines over SSH and is stopped at the locked Thumbturn: strict security. The thumbturn is turned to unlocked, security relaxed, and the agent's connections pass through to the remote machines while a stopwatch above the thumbturn counts down. When the time runs out, it is turned back to locked and the access stops.</desc>
+  <style>
+    /* Colours: light by default, dark when the viewer's system is dark.
+       The background stays transparent, so the page's own shows through.
+       As in the app: green while the gate is closed, red while it is open. */
+    svg {
+      --fg: #1f2328;
+      --muted: #59636e;
+      --line: #d1d9e0;
+      --card: #f6f8fa;
+      --closed: #1a7f37;
+      --open: #cf222e;
+      --packet: #0969da;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --fg: #e6edf3;
+        --muted: #9198a1;
+        --line: #3d444d;
+        --card: #151b23;
+        --closed: #3fb950;
+        --open: #f85149;
+        --packet: #4493f8;
+      }
+    }
+
+    .card   { fill: var(--card); stroke: var(--line); stroke-width: 2; }
+    .ink    { fill: var(--fg); }
+    .stroke { fill: none; stroke: var(--fg); stroke-width: 4; stroke-linecap: round; }
+    .wire   { fill: none; stroke: var(--line); stroke-width: 3; stroke-dasharray: 2 8; stroke-linecap: round; }
+    .label  { fill: var(--fg); font-size: 17px; font-weight: 600; text-anchor: middle; }
+    .state  { font-size: 13px; font-weight: 700; letter-spacing: 0.12em; text-anchor: middle; }
+    .note   { font-size: 11px; font-weight: 600; letter-spacing: 0.1em; text-anchor: middle; }
+    .packet { fill: var(--packet); opacity: 0; }
+    .frame  { fill: none; stroke: var(--line); stroke-width: 2; }
+    .frame-title { fill: var(--muted); font-size: 15px; font-weight: 600; }
+
+    /* One 10 s cycle, every part keyed to the same percentages:
+        0-20 %  locked: a request is stopped at the gate
+       22-30 %  the thumbturn is turned to unlocked
+       32-66 %  requests pass through to the three remote hosts
+       74-82 %  the thumbturn is turned back to locked                */
+    .cycle { animation-duration: 10s; animation-iteration-count: infinite; animation-timing-function: linear; }
+
+    /* The knob: the locked drawing, turned about its centre by the angle
+       between thumbturn-locked.svg and thumbturn-unlocked.svg. */
+    #knob { transform-box: view-box; transform-origin: 67.733333px 67.733333px; animation-name: turn; }
+    @keyframes turn {
+      0%, 22%   { transform: rotate(0deg);      animation-timing-function: ease-in-out; }
+      30%, 74%  { transform: rotate(-93.724deg); animation-timing-function: ease-in-out; }
+      82%, 100% { transform: rotate(0deg); }
+    }
+    /* The indicator arc changes once the turn is complete, as the bolt throws. */
+    #arc-locked   { animation-name: arc-locked; }
+    #arc-unlocked { opacity: 0; animation-name: arc-unlocked; }
+    @keyframes arc-locked   { 0%, 29% { opacity: 1; } 30%, 74% { opacity: 0; } 75%, 100% { opacity: 1; } }
+    @keyframes arc-unlocked { 0%, 29% { opacity: 0; } 30%, 74% { opacity: 1; } 75%, 100% { opacity: 0; } }
+
+    #closed-text, #strict-text  { fill: var(--closed); animation-name: show-closed; }
+    #open-text, #relaxed-text   { fill: var(--open); opacity: 0; animation-name: show-open; }
+    @keyframes show-closed { 0%, 29% { opacity: 1; } 29.5%, 74% { opacity: 0; } 74.5%, 100% { opacity: 1; } }
+    @keyframes show-open   { 0%, 29.5% { opacity: 0; } 30%, 74% { opacity: 1; } 74.5%, 100% { opacity: 0; } }
+
+    /* Wires: grey and dashed while closed, solid red while open. */
+    .wire-live { animation-name: wire-live; }
+    @keyframes wire-live {
+      0%, 29%   { stroke: var(--line); stroke-dasharray: 2 8; }
+      30%, 74%  { stroke: var(--open); stroke-dasharray: 10 0; }
+      75%, 100% { stroke: var(--line); stroke-dasharray: 2 8; }
+    }
+
+    /* The request that is stopped. */
+    #blocked { animation-name: blocked; }
+    @keyframes blocked {
+      0%   { opacity: 0; transform: translate(178px, 130px); }
+      3%   { opacity: 1; transform: translate(190px, 130px); }
+      12%  { opacity: 1; transform: translate(318px, 130px); animation-timing-function: ease-out; }
+      16%  { opacity: 1; transform: translate(294px, 130px); }
+      20%, 100% { opacity: 0; transform: translate(294px, 130px); }
+    }
+    #stop { opacity: 0; animation-name: stop; }
+    @keyframes stop { 0%, 11% { opacity: 0; } 12%, 18% { opacity: 1; } 21%, 100% { opacity: 0; } }
+
+    /* The requests that pass: one to each remote host. */
+    #pass1 { animation-name: pass1; }
+    #pass2 { animation-name: pass2; }
+    #pass3 { animation-name: pass3; }
+    @keyframes pass1 {
+      0%, 32% { opacity: 0; transform: translate(190px, 130px); }
+      34%     { opacity: 1; transform: translate(200px, 130px); }
+      42%     { opacity: 1; transform: translate(400px, 130px); }
+      50%     { opacity: 1; transform: translate(612px, 76px); }
+      53%, 100% { opacity: 0; transform: translate(622px, 76px); }
+    }
+    @keyframes pass2 {
+      0%, 38% { opacity: 0; transform: translate(190px, 130px); }
+      40%     { opacity: 1; transform: translate(200px, 130px); }
+      48%     { opacity: 1; transform: translate(400px, 130px); }
+      56%     { opacity: 1; transform: translate(612px, 130px); }
+      59%, 100% { opacity: 0; transform: translate(622px, 130px); }
+    }
+    @keyframes pass3 {
+      0%, 44% { opacity: 0; transform: translate(190px, 130px); }
+      46%     { opacity: 1; transform: translate(200px, 130px); }
+      54%     { opacity: 1; transform: translate(400px, 130px); }
+      62%     { opacity: 1; transform: translate(612px, 184px); }
+      65%, 100% { opacity: 0; transform: translate(622px, 184px); }
+    }
+
+    /* The stopwatch: appears once the gate is open, and its pie runs out
+       counter-clockwise exactly when the thumbturn turns back to locked.
+       The pie is a circle's stroke as wide as its radius (2 pi 7 = 43.982
+       long); its path starts at 12 o'clock and runs clockwise, so shortening
+       the dash moves the pie's edge back counter-clockwise. */
+    #stopwatch { opacity: 0; animation-name: stopwatch; }
+    @keyframes stopwatch { 0%, 29% { opacity: 0; } 30%, 77% { opacity: 1; } 80%, 100% { opacity: 0; } }
+    #stopwatch-pie { animation-name: stopwatch-pie; }
+    @keyframes stopwatch-pie {
+      0%, 30%   { stroke-dasharray: 43.982 43.982; }
+      74%, 100% { stroke-dasharray: 0 43.982; }
+    }
+
+    /* Each host's light comes on when its request arrives. */
+    .led  { fill: var(--line); }
+    #led1 { animation-name: led1; }
+    #led2 { animation-name: led2; }
+    #led3 { animation-name: led3; }
+    @keyframes led1 { 0%, 49% { fill: var(--line); } 50%, 74% { fill: var(--packet); } 75%, 100% { fill: var(--line); } }
+    @keyframes led2 { 0%, 55% { fill: var(--line); } 56%, 74% { fill: var(--packet); } 75%, 100% { fill: var(--line); } }
+    @keyframes led3 { 0%, 61% { fill: var(--line); } 62%, 74% { fill: var(--packet); } 75%, 100% { fill: var(--line); } }
+
+    /* No motion wanted: a still picture of the gate open, requests through. */
+    @media (prefers-reduced-motion: reduce) {
+      .cycle { animation: none; }
+      #knob { transform: rotate(-93.724deg); }
+      #arc-locked { opacity: 0; }
+      #arc-unlocked { opacity: 1; }
+      .wire-live { stroke: var(--open); stroke-dasharray: none; }
+      #closed-text, #strict-text { opacity: 0; }
+      #open-text, #relaxed-text { opacity: 1; }
+      .led { fill: var(--packet); }
+      #stopwatch { opacity: 1; }
+      #stopwatch-pie { stroke-dasharray: 29.321 43.982; }
+    }
+  </style>
+
+  <!-- Your workstation: the agent and the thumbturn. -->
+  <rect class="frame" x="30" y="12" width="474" height="292" rx="14"/>
+  <text class="frame-title" x="50" y="38">Your workstation</text>
+
+  <g transform="translate(0, 28)">
+
+  <!-- Wires: agent to gate, gate to each remote host. -->
+  <path class="wire wire-live cycle" d="M 178 130 H 340"/>
+  <path class="wire wire-live cycle" d="M 460 130 C 530 130, 540 76, 612 76"/>
+  <path class="wire wire-live cycle" d="M 460 130 H 612"/>
+  <path class="wire wire-live cycle" d="M 460 130 C 530 130, 540 184, 612 184"/>
+
+  <!-- AI agent: a small robot head. -->
+  <g>
+    <line class="stroke" x1="120" y1="62" x2="120" y2="80"/>
+    <circle class="ink" cx="120" cy="58" r="7"/>
+    <rect class="card" x="66" y="80" width="108" height="100" rx="22"/>
+    <circle class="ink" cx="100" cy="120" r="10"/>
+    <circle class="ink" cx="140" cy="120" r="10"/>
+    <path class="stroke" d="M 98 152 Q 120 164 142 152"/>
+    <text class="label" x="120" y="214">AI agent</text>
+  </g>
+
+  <!-- Requests (drawn before the gate, so they pass behind it). -->
+  <circle id="blocked" class="packet cycle" r="9"/>
+  <circle id="pass1" class="packet cycle" r="9"/>
+  <circle id="pass2" class="packet cycle" r="9"/>
+  <circle id="pass3" class="packet cycle" r="9"/>
+
+  <!-- The thumbturn: the traced photo from gfx/thumbturn-locked.svg and
+       gfx/thumbturn-unlocked.svg (the same drawing, turned), in their own
+       135.47-unit space. The paths and the arcs are copied from those files
+       unchanged; the knob is turned by #knob's rotation in the style above.
+       Built by gfx/build_pictograph.py from gfx/thumbturn_pictograph.template.svg:
+       edit the template or the two drawings, then run the script. -->
+  <svg x="328" y="58" width="144" height="144" viewBox="0 0 135.46667 135.46667" overflow="visible">
+    <g id="knob" class="cycle">
+      <g transform="@@LAYER1@@">
+        <g transform="@@G32@@">
+          <g transform="@@G62@@">
+@@KNOB@@
+          </g>
+        </g>
+      </g>
+    </g>
+    <path id="arc-locked" class="cycle" style="@@ARC_LOCKED_STYLE@@" d="@@ARC_LOCKED@@"/>
+    <path id="arc-unlocked" class="cycle" style="@@ARC_UNLOCKED_STYLE@@" d="@@ARC_UNLOCKED@@"/>
+  </svg>
+  <text class="label" x="400" y="224">Thumbturn</text>
+
+  <!-- Stopwatch: time left while the gate is open. -->
+  <g id="stopwatch" class="cycle">
+    <circle cx="400" cy="40" r="17" style="fill: none; stroke: var(--fg); stroke-width: 3"/>
+    <circle id="stopwatch-pie" class="cycle" cx="400" cy="40" r="7" transform="rotate(-90 400 40)"
+            style="fill: none; stroke: var(--fg); stroke-width: 14; stroke-dasharray: 43.982 43.982"/>
+  </g>
+  <text id="closed-text" class="state cycle" x="400" y="246">CLOSED</text>
+  <text id="open-text" class="state cycle" x="400" y="246">OPEN</text>
+  <text id="strict-text" class="note cycle" x="400" y="264">STRICT SECURITY</text>
+  <text id="relaxed-text" class="note cycle" x="400" y="264">SECURITY RELAXED</text>
+
+  <!-- Stopped at the gate. -->
+  <g id="stop" class="cycle" style="stroke: var(--fg); stroke-width: 5; stroke-linecap: round">
+    <line x1="294" y1="94" x2="310" y2="110"/>
+    <line x1="310" y1="94" x2="294" y2="110"/>
+  </g>
+
+  <!-- Remote hosts: three servers. -->
+  <g>
+    <rect class="card" x="622" y="58" width="128" height="36" rx="7"/>
+    <line class="stroke" x1="640" y1="76" x2="690" y2="76" style="stroke: var(--muted); stroke-width: 3"/>
+    <circle id="led1" class="led cycle" cx="730" cy="76" r="6"/>
+    <rect class="card" x="622" y="112" width="128" height="36" rx="7"/>
+    <line class="stroke" x1="640" y1="130" x2="690" y2="130" style="stroke: var(--muted); stroke-width: 3"/>
+    <circle id="led2" class="led cycle" cx="730" cy="130" r="6"/>
+    <rect class="card" x="622" y="166" width="128" height="36" rx="7"/>
+    <line class="stroke" x1="640" y1="184" x2="690" y2="184" style="stroke: var(--muted); stroke-width: 3"/>
+    <circle id="led3" class="led cycle" cx="730" cy="184" r="6"/>
+    <text class="label" x="686" y="232">Remote machines</text>
+  </g>
+
+  </g>
+</svg>

@@ -1,7 +1,7 @@
 # Thumbturn
 A relatively secure way to let AI agents work on your remote hosts via SSH, on-demand.
 
-![Logo](gfx/thumbturn.png)
+![Thumbturn: an AI agent reaches your remote machines over SSH only while the thumbturn on your workstation is open, and a timer can close it again](gfx/thumbturn_pictograph.svg)
 
 ## Why
 It is really easy to create pre-shared SSH keys and thus enable password-less SSH access from machine A to machine B. The problem is that, once created, it is not easy to safely remove it and put it back on-demand. This application aims to resolve that problem by enabling relatively secure way of enabling and disabling the SSH access on demand. The application is designed to be controlled by a human, the administrator, while the password-less SSH access it controls is meant for tools, scripts, and AI agents.
