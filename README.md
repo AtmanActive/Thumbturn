@@ -4,12 +4,12 @@ A relatively secure way to let AI agents work on your remote hosts via SSH, on-d
 ![Thumbturn: an AI agent reaches your remote machines over SSH only while the thumbturn on your workstation is open, and a timer can close it again](gfx/thumbturn_pictograph.svg)
 
 ## Why
-It is really easy to create pre-shared SSH keys and thus enable password-less SSH access from machine A to machine B. The problem is that, once created, it is not easy to safely remove it and put it back on-demand. This application aims to resolve that problem by enabling relatively secure way of enabling and disabling the SSH access on demand. The application is designed to be controlled by a human, the administrator, while the password-less SSH access it controls is meant for tools, scripts, and AI agents.
+It is really easy to create pre-shared SSH keys and thus enable password-less SSH access from machine A to machine B. The problem is that, once created, it is not that easy to safely remove access and, later on, to put it back. This application aims to resolve that problem by providing relatively secure way of enabling and disabling the SSH access on demand. The application is designed to be controlled by a human, the administrator, while the password-less SSH access it controls is meant for tools, scripts, and AI agents.
 
-So, on-demand SSH remote access without leaving permanent wormholes behind. That's the whole point.
+So, on-demand SSH remote access without leaving permanent wormholes behind.
 
 ## How
-By enabling the local machine (originator) to resolve the public-to-private SSH key from a separate Linux account, otherwise unreachable from the regular desktop/AI account. The private key is not held in your home directory.
+By configuring the local machine (originator) to resolve the public-to-private SSH key from a separate Linux account, unreachable from the regular desktop/AI account. The private key is not held in your home directory, as is usually the case.
 
 ## Architecture
 
@@ -71,14 +71,16 @@ flowchart LR
     gatesvc -.->|"who connected, what passed"| log
 ```
 
-The private key never leaves the key account: its ssh-agent signs on request but never hands the key out. Your `~/.ssh/config` points ssh at the gate socket, which exists only while the gate is open, and only your account can reach it. When Thumbturn gate STOPs, or a timer runs out, or a reboot happens, the socket gets removed, thus making password-less SSH stop working at once; then the ssh connections the gate let in are ended, and the remotes are checked for keys added meanwhile (see [When the gate closes](#when-the-gate-closes)). Dotted arrows are for status checks, logging, and the Remotes tab's own terminal commands.
+The private key never leaves the key account: its ssh-agent signs requests but never hands the key out. Your `~/.ssh/config` points ssh at the gate socket, which exists only while the gate is open, and only your account can reach it. When Thumbturn gate STOPs, or a timer runs out, or a reboot happens, the socket gets removed, thus making password-less SSH stop working at once; then the ssh connections the gate let through are ended, and the remotes are checked for keys added in the meanwhile (see [When the gate closes](#when-the-gate-closes)). Dotted arrows are for status checks, logging, and the Remotes tab's own terminal commands.
 
 ## Intended use
 As a desktop application running on Debian 13 KDE Plasma Linux distribution.
 
-When you set it to ON, it allows password-less SSH access to configured hosts.
-When you set it to OFF, the password-less SSH access becomes unavailable.
-Reboot always resets it to OFF.
+All other operating systems and desktop environments are welcome to participate.
+
+When you set the gate to ON, it allows password-less SSH access to configured hosts.
+When you set the gate to OFF, the password-less SSH access becomes unavailable.
+A workstation reboot always resets it to OFF.
 ON state can be timer-based as well, so it automatically closes the gate after N minutes.
 
 ## Demo
